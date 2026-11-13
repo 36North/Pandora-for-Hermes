@@ -46,7 +46,7 @@ Supports Pandora Free, Plus and Premium.
 
 Powered by mpv for local playback. The plugin can automatically download a verified portable build, or you can install it yourself using `hermes pandora setup`.
 
-Install from the plugin store (Capabilities → Plugins) or via the CLI (`hermes plugins install pandora`). Uninstall with the plugin's trash icon in Capabilities → Plugins (or `hermes plugins remove pandora`) — by design that keeps your saved login so a reinstall starts signed in. To also delete your Pandora credentials, the saved session and the downloaded mpv build, download `scripts/full-wipe-pandora-plugin.ps1` from the repo and run it — it is not shipped in the package, so it survives uninstalls, and it performs the uninstall itself.
+Install from the plugin store (Capabilities → Plugins) or via the CLI (`hermes plugins install 36North/Pandora-for-Hermes#pandora --yes-deps --enable`). Uninstall by running the full-wipe script shipped inside the plugin (`<profile>\plugins\pandora\scripts\full-wipe-pandora-plugin.ps1` in the installed tree): it uninstalls the plugin from every profile and removes everything it left behind — the saved session, the `PANDORA_*` credentials (including the managed env layer), the mpv build, diagnostics, the desktop half and the plugin's config registrations. The trash icon and `hermes plugins remove` only remove part of it (they keep the login and mpv build) and also delete the shipped script copy; if you use either, re-download the script from the repository and run it to finish the job.
 
 ## Catalog entry (`plugin-catalog/pandora.yaml`)
 
@@ -54,7 +54,7 @@ Install from the plugin store (Capabilities → Plugins) or via the CLI (`hermes
 name: pandora
 repo: https://github.com/36North/Pandora-for-Hermes
 subdir: pandora
-sha: 77bf6472b003557832cf7b928eafdbd942abf3e3   # pushed: -p profile rule, gateway/toolset steps, wipe pre-flight warning, chip screenshot
+sha: d8793c90ce6ad3a3a2d030296ecc0998282b6dc0   # local HEAD 2026-11-13: shipped wipe script + hardened wipe (config scrub, no-op classifier). Push to main before the PR, then re-pin to the SHA validated by the clean-slate install test
 description: >-
   Unofficial Pandora client for Hermes — your music, your desktop, your agents,
   all connected: stations, playback, thumbs, search, playlists, Cast, and seven

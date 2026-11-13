@@ -81,12 +81,16 @@ toggle in that panel — the chip appears in the status bar.
 
 ### 4. Uninstall
 
-```bash
-hermes -p <profile> pandora logout      # delete the session and saved credentials
-hermes -p <profile> plugins remove pandora   # or the trash icon in Capabilities → Plugins
-```
-
-That keeps your login and the mpv build, so a reinstall starts signed in. For a complete wipe — credentials, mpv build, desktop half, and the plugin itself from every profile — close Hermes Desktop and run the full-wipe script shipped inside the plugin (`<profile>\plugins\pandora\scripts\full-wipe-pandora-plugin.ps1`): the script performs the uninstall itself, so run it instead of the two commands above. Note that `plugins remove` also deletes the shipped copy, so if you have already removed the plugin, fetch a fresh one from this repository first. Details: [Uninstall](#uninstall).
+Uninstalling means removing everything the plugin left behind, not just the
+plugin itself. Close Hermes Desktop and run the full-wipe script shipped
+inside the plugin (`<profile>\plugins\pandora\scripts\full-wipe-pandora-plugin.ps1`):
+it uninstalls the plugin from every profile and deletes the saved session,
+the `PANDORA_*` credentials (including the managed env layer), the mpv build,
+diagnostics, the desktop half and the plugin's config registrations. Add
+`-DryRun` to preview. The Desktop trash icon and `hermes plugins remove`
+still exist but only remove part of it (they keep the login and mpv build) —
+if you use either, follow up with the script to finish. Details:
+[Uninstall](#uninstall).
 
 ---
 
@@ -309,49 +313,52 @@ reachable when it fires. Crons run with `skip_memory=True`.
 
 ## Uninstall
 
-**Desktop:** Capabilities → Plugins → pick the profile you installed into → the
-**trash** icon next to **Pandora for Hermes** → confirm. That removes the
-plugin, its install record and the status-bar half. The on/off switch beside it
-only disables the plugin — the files stay.
-
-**CLI:** `hermes plugins remove pandora` — one home at a time (the profile
-selector in that same panel shows which profile has it).
-
-Uninstalling deliberately keeps your saved login and the downloaded mpv build,
-so reinstalling starts where you left off. To remove **everything** — the saved
-session (`providers.pandora` in `auth.json`), the `PANDORA_*` values in `.env`
-and the managed env layer, `plugin-data\pandora` (mpv, ~120 MB) and the desktop
-half — close Hermes Desktop and run the full-wipe script shipped inside the
-plugin: `<profile>\plugins\pandora\scripts\full-wipe-pandora-plugin.ps1` (the
-same relative path under any launch home). It uninstalls the plugin from every
-profile itself, so run it instead of the steps above. Note that `plugins
-remove` also deletes the shipped copy, so if you have already removed the
-plugin, download a fresh copy from this repository first. From a plain
-PowerShell window:
+Uninstalling means removing everything the plugin left behind — the plugin
+from every profile, the saved session (`providers.pandora` in `auth.json`),
+the `PANDORA_*` values in `.env` and in the managed env layer,
+`plugin-data\pandora` (the mpv build, ~120 MB, plus diagnostics), the
+desktop half, and the plugin's registrations in each home's `config.yaml`.
+Close Hermes Desktop and run the full-wipe script shipped inside the plugin
+(the same relative path under any launch home):
 
 ```powershell
-# only needed if the plugin was already removed:
-curl.exe -fsSL -o full-wipe-pandora-plugin.ps1 https://raw.githubusercontent.com/36North/Pandora-for-Hermes/main/pandora/scripts/full-wipe-pandora-plugin.ps1
-powershell -ExecutionPolicy Bypass -File .\full-wipe-pandora-plugin.ps1
+powershell -ExecutionPolicy Bypass -File <profile>\plugins\pandora\scripts\full-wipe-pandora-plugin.ps1
 ```
 
 Add `-DryRun` to see exactly what it would remove without changing anything.
-
-It asks for confirmation, backs up every file it edits (`.bak-<timestamp>`), and
-then uninstalls the plugin from every profile on the machine. It also stops the
+It asks for confirmation, backs up every file it edits (`.bak-<timestamp>`),
+uninstalls the plugin from every profile on the machine, and stops the
 plugin's own mpv first (closing the Desktop window does not always stop the
 gateway, whose kill-on-close job keeps mpv alive) — if `PANDORA_MPV_PATH`
 points at a different mpv, stop that player first. Anything still locked (an
 open log) is listed; close Hermes Desktop and re-run (it is idempotent) to
 finish.
 
-**Already ran `plugins remove`?** Nothing is lost — the shipped copy is gone,
-but the script can be downloaded from this repository again (as above) and run;
-it finishes the job (credentials, `plugin-data\pandora` with the mpv build, the desktop
-half, and any other profile's copy). To do it by hand instead, delete
+**Removed the plugin with the trash icon or `hermes plugins remove` instead?**
+Those remove the plugin, its install record and the status-bar half (the
+on/off switch beside the plugin only disables it — the files stay), but keep
+the saved login and the mpv build, and they delete the shipped script copy.
+Download a fresh one from this repository first, then run it to finish the
+job:
+
+```powershell
+curl.exe -fsSL -o full-wipe-pandora-plugin.ps1 https://raw.githubusercontent.com/36North/Pandora-for-Hermes/main/pandora/scripts/full-wipe-pandora-plugin.ps1
+powershell -ExecutionPolicy Bypass -File .\full-wipe-pandora-plugin.ps1
+```
+
+To do it by hand instead: delete
 `%LOCALAPPDATA%\hermes\plugin-data\pandora` (stop a stray `mpv.exe` under
 `bin\` first if a file is locked) and
-`%LOCALAPPDATA%\hermes\desktop-plugins\pandora`.
+`%LOCALAPPDATA%\hermes\desktop-plugins\pandora`, remove the `pandora` entries
+from `known_plugin_toolsets` / `plugins` / `tools` in each home's
+`config.yaml`, and strip `providers.pandora` from `auth.json` and the
+`PANDORA_*` lines from `.env` and the managed env layer.
+
+Two things no uninstall removes: the `HERMES_MANAGED_DIR` user variable, if
+you created it (shared infrastructure — harmless with an empty managed
+folder), and the shared install workspace under
+`%LOCALAPPDATA%\hermes\installs`, which Hermes reclaims when the environment
+is rebuilt (core behavior, the same for every plugin).
 
 ## Configuration
 
