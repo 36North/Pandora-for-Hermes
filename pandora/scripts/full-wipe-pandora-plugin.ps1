@@ -33,20 +33,20 @@
   (pandora\scripts\full-wipe-pandora-plugin.ps1), so an installed plugin carries
   its own uninstaller. `hermes plugins remove` deletes that copy with the
   plugin; in that case download it again from the repository (the README's
-  Uninstall section has the URL) and run that copy. Running it while the plugin
-  is still installed is safe: PowerShell loads the whole script into memory
-  before executing, so it keeps running while the plugin tree is deleted. Close Hermes
-  Desktop before running (a running gateway keeps plugin files open; the CLI
-  parks those trees and the next start finishes the delete). Note that closing
-  the Desktop window does not always stop the gateway, whose kill-on-close job
-  keeps the plugin's mpv alive — the script now stops that mpv itself (by its
-  path under plugin-data\pandora\bin) before deleting. If PANDORA_MPV_PATH
-  points at a different mpv, stop that player first. Anything still locked
-  (an open diag.log) is reported, and the script is safe to re-run once
-  Hermes is closed. A pre-flight check warns loudly while the desktop app is
-  still running, because it re-provisions what the wipe deletes (re-copying
-  the desktop half, re-downloading mpv) — close the app first for a
-  deterministic result.
+  Uninstall section has the URL) and run that copy. Because the shipped copy
+  lives inside the tree it deletes, the script first re-launches itself from a
+  copy under %TEMP%; that copy is kept when the wipe cannot finish, so the
+  "close Hermes and re-run" advice always points at a script that exists.
+  Close Hermes Desktop before running AND stop the background gateway
+  (`hermes gateway stop`, plus `hermes -p <profile> gateway stop` for each
+  profile with Pandora): closing the window leaves the gateway and its plugin
+  host running, and they keep plugin files open. The script names any such
+  process in its pre-flight warning. Anything still locked is parked in
+  <home>\cache\plugin-pending-delete and deleted at the next gateway start, so
+  a reinstall does not trip over a leftover `plugins\pandora` directory. It
+  also stops the plugin's own mpv (by its path under
+  plugin-data\pandora\bin) before deleting; if PANDORA_MPV_PATH points at a
+  different mpv, stop that player first. The script is safe to re-run.
 #>
 param([switch]$Yes, [switch]$DryRun)
 
@@ -57,7 +57,7 @@ trap {
   Write-Host ''
   Write-Host ("ERROR: " + $_.Exception.Message) -ForegroundColor Red
   Write-Host ("At: " + $_.InvocationInfo.PositionMessage) -ForegroundColor DarkYellow
-  Write-Host 'Nothing further was changed. Fix the cause and re-run.' -ForegroundColor Red
+  Write-Host 'The run stopped at this error; anything reported above was changed.' -ForegroundColor Red
   if ($Host.Name -eq 'ConsoleHost') { Read-Host 'Press Enter to close' }
   exit 1
 }
@@ -72,6 +72,52 @@ if (-not (Test-Path -LiteralPath $root)) { throw "Hermes home not found: $root" 
 # bare `hermes` calls below mean the global profile, as they should here.
 Remove-Item Env:HERMES_HOME -ErrorAction SilentlyContinue
 
+# ---------------------------------------------------------------------------
+# Copy-out bootstrap.
+#
+# The shipped copy lives inside plugins\pandora - the very tree this script
+# deletes. Windows lets the running .ps1 be deleted, so a run that cannot
+# finish would leave no script to re-run (observed 2026-11-13: the tree was
+# locked, the script deleted itself, and the "close Hermes and re-run" advice
+# was impossible to follow). Relaunch a copy from %TEMP% - outside every tree
+# this script removes - and let that copy do the work. The copy survives a
+# failed run and its path is printed there, so the advice stays executable.
+# ---------------------------------------------------------------------------
+$selfInsideTree = $PSCommandPath -and ($PSCommandPath -match '[\\/]plugins[\\/]pandora[\\/]')
+if ($selfInsideTree -and -not $DryRun -and -not $env:PANDORA_WIPE_RELAUNCHED) {
+  $launchCwd = (Get-Location).Path
+  $copyDir = Join-Path ([System.IO.Path]::GetTempPath()) ("pandora-wipe-" + $stamp)
+  New-Item -ItemType Directory -Path $copyDir -Force | Out-Null
+  $copyPath = Join-Path $copyDir 'full-wipe-pandora-plugin.ps1'
+  Copy-Item -LiteralPath $PSCommandPath $copyPath -Force
+  Write-Host "Running from a copy outside the plugin tree: $copyPath"
+  # The parent process waits for the child, so its own working directory must
+  # not sit in a tree the child is about to delete (a process CWD is a handle
+  # on the directory: Windows then refuses the delete with "it is in use").
+  Set-Location $root
+  $env:PANDORA_WIPE_RELAUNCHED = '1'
+  $env:PANDORA_WIPE_COPYDIR = $copyDir
+  $env:PANDORA_WIPE_COPY = $copyPath
+  $childArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $copyPath)
+  if ($Yes) { $childArgs += '-Yes' }
+  if ($DryRun) { $childArgs += '-DryRun' }
+  # Relaunch the same PowerShell engine the user started (Windows PowerShell
+  # 5.1 or pwsh 7), not a hard-coded powershell.exe.
+  $psExe = 'powershell.exe'
+  try { $psExe = (Get-Process -Id $PID).Path } catch { }
+  & $psExe @childArgs
+  $code = $LASTEXITCODE
+  Remove-Item Env:PANDORA_WIPE_RELAUNCHED, Env:PANDORA_WIPE_COPYDIR, Env:PANDORA_WIPE_COPY -ErrorAction SilentlyContinue
+  if ((Test-Path -LiteralPath $launchCwd) -and ($launchCwd -notmatch '[\\/]plugins[\\/]pandora([\\/]|$)')) {
+    Set-Location $launchCwd
+  }
+  exit $code
+}
+
+# Never delete a tree while this process sits inside it. A CWD inside the tree
+# blocks both the CLI's rename and this script's delete ("it is in use").
+Set-Location $root
+
 if (-not $Yes -and -not $DryRun) {
   Write-Host "This uninstalls Pandora from Hermes and deletes its saved login," -ForegroundColor Yellow
   Write-Host "credentials, downloaded mpv build and diagnostics under $root." -ForegroundColor Yellow
@@ -79,17 +125,31 @@ if (-not $Yes -and -not $DryRun) {
   if ($answer -ne 'WIPE') { Write-Host 'Aborted. Nothing was changed.'; return }
 }
 
-# A desktop app still running re-provisions what this wipe deletes: it
-# re-copies the desktop half and the running backend re-downloads the mpv
-# build (observed 2026-11-12 — both trees were back within two minutes).
-# Warn so the user can close the app and re-run instead of wondering why the
-# leftovers returned.
-$liveHermes = @(Get-Process -Name 'Hermes' -ErrorAction SilentlyContinue)
-if ($liveHermes.Count -gt 0) {
-  Write-Host "WARNING: Hermes Desktop is still running ($($liveHermes.Count) process(es))." -ForegroundColor Yellow
-  Write-Host '         It will re-copy the desktop half and re-download mpv as you delete' -ForegroundColor Yellow
-  Write-Host '         them. For a deterministic wipe, close the app first and re-run' -ForegroundColor Yellow
-  Write-Host '         (idempotent); a stopped gateway keeps any plugin tree it has loaded locked.' -ForegroundColor Yellow
+# Two kinds of process keep this wipe from finishing: the Desktop app itself
+# (it re-copies the desktop half and the backend re-downloads the mpv build -
+# observed 2026-11-12) and the background gateway + plugin host, which survive
+# closing the window and keep plugin files open (observed 2026-11-13: the app
+# was closed, the gateway held the tree, and the delete left a half-deleted
+# plugin directory). Name both, with pids, so a failed run is diagnosable; the
+# fallback below parks whatever stays locked for the next gateway start.
+$holders = @()
+$holders += @(Get-Process -Name 'Hermes' -ErrorAction SilentlyContinue |
+  ForEach-Object { [pscustomobject]@{ Id = $_.Id; Label = 'Hermes Desktop' } })
+$holders += @(Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
+  Where-Object { $_.CommandLine -and ($_.CommandLine -match 'hermes_cli\.main\s+gateway\s+run' -or $_.CommandLine -match 'hermes_cli\.plugin_host_child') } |
+  ForEach-Object {
+    $what = if ($_.CommandLine -match 'plugin_host_child') { 'plugin host' } else { 'gateway' }
+    [pscustomobject]@{ Id = $_.ProcessId; Label = "Hermes $what" }
+  })
+if ($holders.Count -gt 0) {
+  Write-Host ("WARNING: Hermes is still running ({0} process(es)):" -f $holders.Count) -ForegroundColor Yellow
+  foreach ($holder in $holders) { Write-Host ("         pid {0}  {1}" -f $holder.Id, $holder.Label) -ForegroundColor Yellow }
+  Write-Host '         The app restores what this wipe deletes; the gateway and its' -ForegroundColor Yellow
+  Write-Host '         plugin host keep plugin files locked. For a deterministic wipe,' -ForegroundColor Yellow
+  Write-Host '         close the app and stop the background gateway:' -ForegroundColor Yellow
+  Write-Host '           hermes gateway stop                  (default home)' -ForegroundColor Yellow
+  Write-Host '           hermes -p <profile> gateway stop     (each profile with Pandora)' -ForegroundColor Yellow
+  Write-Host '         Anything still locked is parked and removed at the next gateway start.' -ForegroundColor Yellow
 }
 
 $homes = @($root)
@@ -254,7 +314,6 @@ if ($leftovers.Count -gt 0) {
 # Uninstall the code from every home. The CLI is what removes the tree and the
 # install metadata together; a direct delete is the fallback if it is missing.
 $hermesExe = Get-Command hermes -ErrorAction SilentlyContinue
-Push-Location $root   # never hold a working directory inside a tree being removed
 $savedEap = $ErrorActionPreference
 $ErrorActionPreference = 'SilentlyContinue'   # a home without the plugin must not stop the run
 try {
@@ -283,15 +342,46 @@ try {
   Write-Warning "the CLI reported an error for one home; the fallback delete below still runs: $($_.Exception.Message)"
 } finally {
   $ErrorActionPreference = $savedEap
-  Pop-Location
 }
 
+$deferred = @()
+$failed   = @()
 foreach ($h in $everyDir) {
   $tree = Join-Path $h 'plugins\pandora'
-  if (Test-Path -LiteralPath $tree) {
-    if ($DryRun) { Write-Host "  would remove leftover $tree"; continue }
-    try { Remove-Item -LiteralPath $tree -Recurse -Force; Write-Host "  removed leftover $tree" }
-    catch { Write-Warning "could not remove $tree (close Hermes and re-run)" }
+  if (-not (Test-Path -LiteralPath $tree)) { continue }
+  if ($DryRun) { Write-Host "  would remove leftover $tree"; continue }
+  try {
+    Remove-Item -LiteralPath $tree -Recurse -Force -ErrorAction Stop
+    Write-Host "  removed leftover $tree"
+  } catch {
+    # A running gateway/plugin host keeps plugin files open, so Windows refuses
+    # both the delete and (usually) a rename. Either way the tree must leave
+    # plugins\, or a plain reinstall answers "already exists". Park it where the
+    # gateway's startup sweep looks (same mechanism `hermes plugins remove`
+    # uses): <home>\cache\plugin-pending-delete. A directory is swept directly;
+    # a refused rename leaves a .path note that names the tree to sweep.
+    $cache = Join-Path $h 'cache\plugin-pending-delete'
+    try { New-Item -ItemType Directory -Path $cache -Force | Out-Null } catch { }
+    $parked = $false
+    try {
+      Move-Item -LiteralPath $tree -Destination (Join-Path $cache ("pandora-" + $stamp)) -ErrorAction Stop
+      Write-Host "  parked leftover $tree (locked by a running Hermes)"
+      $parked = $true
+    } catch {
+      try {
+        $note = Join-Path $cache 'plugins-pandora.path'
+        [System.IO.File]::WriteAllText($note, $tree, [System.Text.UTF8Encoding]::new($false))
+        Write-Host "  deferred leftover $tree (locked by a running Hermes)"
+        $parked = $true
+      } catch { }
+    }
+    if ($parked) {
+      Write-Host '    it will be deleted at the next gateway start' -ForegroundColor Yellow
+      $deferred += $tree
+    } else {
+      Write-Warning "could not remove $tree - close Hermes, then re-run this script"
+      $failed += $tree
+    }
   }
 }
 
@@ -305,8 +395,46 @@ foreach ($h in $everyDir) {
 Write-Host ''
 if ($DryRun) {
   Write-Host 'Dry run: nothing was changed.' -ForegroundColor Yellow
-} else {
-  Write-Host 'Done. Close and reopen Hermes Desktop; a reinstall now starts signed out.' -ForegroundColor Green
+  if (-not $Yes -and $Host.Name -eq 'ConsoleHost') { Read-Host 'Press Enter to close' }
+  exit 0
 }
-if (-not $Yes -and -not $DryRun -and $Host.Name -eq 'ConsoleHost') { Read-Host 'Press Enter to close' }
+
+# Success means nothing Pandora-shaped is left in a plugins\ directory. A tree
+# that was parked out of plugins\ still counts (the gateway deletes it at the
+# next start); a tree that is still there does not - report it, and leave the
+# copy-out script in place so "close Hermes and re-run" is actually possible.
+$stillThere = @($everyDir | ForEach-Object { Join-Path $_ 'plugins\pandora' } |
+  Where-Object { Test-Path -LiteralPath $_ })
+if ($stillThere.Count -gt 0) {
+  Write-Host 'NOT fully removed: a plugin tree is still in a plugins\ directory:' -ForegroundColor Red
+  foreach ($t in $stillThere) { Write-Host ("  " + $t) -ForegroundColor Red }
+  if ($env:PANDORA_WIPE_COPY -and (Test-Path -LiteralPath $env:PANDORA_WIPE_COPY)) {
+    Write-Host 'The script is still available here; close Hermes and re-run it:' -ForegroundColor Yellow
+    Write-Host ("  powershell -ExecutionPolicy Bypass -File `"" + $env:PANDORA_WIPE_COPY + "`"") -ForegroundColor Yellow
+  } else {
+    Write-Host 'Close Hermes, re-download the script, and re-run it:' -ForegroundColor Yellow
+    Write-Host '  https://raw.githubusercontent.com/36North/Pandora-for-Hermes/main/pandora/scripts/full-wipe-pandora-plugin.ps1' -ForegroundColor Yellow
+  }
+  if (-not $Yes -and $Host.Name -eq 'ConsoleHost') { Read-Host 'Press Enter to close' }
+  exit 1
+}
+
+Write-Host 'Done. Close and reopen Hermes Desktop; a reinstall now starts signed out.' -ForegroundColor Green
+if ($deferred.Count -gt 0) {
+  Write-Host ("  ({0} parked tree(s) will be deleted at the next Hermes start)" -f $deferred.Count) -ForegroundColor Yellow
+}
+# Remove the copy-out workspace on success: the directory the bootstrap created
+# (env var), or - when a user re-ran the printed copy directly - the
+# pandora-wipe-* folder this very script lives in. On failure both are kept so
+# the printed re-run path stays valid.
+$copyOutDirs = @()
+if ($env:PANDORA_WIPE_COPYDIR) { $copyOutDirs += $env:PANDORA_WIPE_COPYDIR }
+if ($PSCommandPath) {
+  $selfDir = Split-Path -Parent $PSCommandPath
+  if ($selfDir -match '[\\/]pandora-wipe-\d{8}-\d{6}$') { $copyOutDirs += $selfDir }
+}
+foreach ($d in @($copyOutDirs | Select-Object -Unique)) {
+  if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue }
+}
+if (-not $Yes -and $Host.Name -eq 'ConsoleHost') { Read-Host 'Press Enter to close' }
 exit 0
