@@ -598,11 +598,11 @@ Pandora ToS: credentials must NOT be stored with a third party.
   (User's real Chrome profile was locked/running — could not read their
   actual localStorage token age; the +26 h probe below covers the
   equivalent question on the API side.)
-- UNVERIFIED: whether inactivityTimeout invalidates the AUTH TOKEN or only
-  the playback-device state (the 401s we see could be the latter). The
-  48 h experiment distinguishes: token 401s at +7 h (machine on) ⇒ token
-  itself dies on inactivity; token OK at +26 h ⇒ device-state theory and
-  keep-alive is less critical.
+- RESOLVED by the 48 h experiment (see below): inactivityTimeout
+  invalidates the AUTH TOKEN itself — a frozen token 401'd on
+  listenerTemplate (no device state involved) after a 7 h idle gap past
+  the 14400 s timeout. Raw tokens die; the SSO-cookie re-mint is the
+  design answer.
 
 ### DISCOVERY 2026-11-14: how the web app actually stays signed in (answers the token question)
 Read from the user's real Chrome profile on disk (Cookies DB + localStorage
@@ -677,18 +677,24 @@ re-mint (the fallback chain handles it, but the frequency is unknown).
 The 48 h frozen-token probes still measure the RAW token lifetime
 (informs how often re-mints would be needed if SSO is absent).
 
-### 48h token-lifetime experiment (IN PROGRESS — no implementation)
-- `token_lifetest/`: `snapshot.json` (token/csrf/cookies frozen 00:19 UTC,
-  chmod 600), `probe.py` (read-only listenerTemplate with the FROZEN token
-  — never re-logs in), `results.log`.
-- Cron one-shots (rob profile, no_agent, catch_up=true, deliver=origin):
-  `pandora token probe +7h`, `pandora token probe +26h`.
-- On completion: delete `snapshot.json`; judge primary vs fallback design
-  from data: if the token survives the overnight off-window (+26 h),
-  token-only needs re-capture only after ~4 h+ away → capture + keep-alive
-  is the whole design; if it dies, keep-alive must be mandatory and the
-  keychain fallback (§10) becomes the zero-friction alternative.
-- Open question for the user: on pandora.com in the browser, how often do
-  you actually get signed out? (Lived experience of web-session longevity
-  — the best proxy for captured-token longevity, since capture copies the
-  exact token the web app uses.)
+### 48h token-lifetime experiment (COMPLETED 2026-11-14 — conclusion recorded)
+- Setup 2026-11-13 16:19 PT (00:19 UTC): `token_lifetest/` — `snapshot.json`
+  (tinker token frozen, chmod 600; token obtained 13:46 PT / 21:46 UTC via
+  password login), `probe.py` (READ-ONLY listenerTemplate with the frozen
+  token — never re-logs in), `results.log`. Cron one-shots (rob profile,
+  no_agent, catch_up, deliver=origin): +7h and +26h.
+- Baseline probe 00:19 UTC (token 2.6 h old): **200 OK** — alive.
+- +7h probe 07:20 UTC / 23:20 PT (token 9.6 h old; 7 h since last
+  successful request; machine ON): **401 `Auth Token is Expired`
+  (errorCode 1001)** — dead.
+- Conclusion: the probe was `listenerTemplate` — a plain read involving no
+  playback-device state. A 401 on it means the server rejected the **auth
+  token itself**: Pandora's inactivityTimeout (14400 s = 4 h) invalidates
+  the token, not merely the device binding. Raw password-flow tokens are
+  ephemeral; any >4 h gap without API use → 401.
+- Design consequence: that 401 is exactly the trigger the SSO-cookie
+  re-mint (IMPLEMENTED 2026-11-14) handles — the token lapses, relogin
+  re-mints silently from the long-lived SSO cookie, no stored password.
+  Keep-alive pings and the keychain fallback (§10) remain demoted.
+- Wrapped up 2026-11-14: +26h probe cancelled before it fired (guaranteed
+  401 — no new information); `token_lifetest/` deleted.
