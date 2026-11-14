@@ -8,3 +8,4 @@ vendor/
 *.dll
 *.zip
 .pytest_cache/
+token_lifetest/

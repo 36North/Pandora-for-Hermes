@@ -82,7 +82,9 @@ toggle in that panel — the chip appears in the status bar.
 ### 4. Uninstall
 
 Uninstalling means removing everything the plugin left behind, not just the
-plugin itself. Close Hermes Desktop and run the full-wipe script shipped
+plugin itself. Close Hermes Desktop, stop the background gateway
+(`hermes gateway stop`; closing the window leaves it and its plugin host
+running), and run the full-wipe script shipped
 inside the plugin (`<profile>\plugins\pandora\scripts\full-wipe-pandora-plugin.ps1`):
 it uninstalls the plugin from every profile and deletes the saved session,
 the `PANDORA_*` credentials (including the managed env layer), the mpv build,
@@ -121,7 +123,7 @@ if you use either, follow up with the script to finish. Details:
 | `hermes pandora logout` | Remove the session (`--keep-credentials` keeps email/password) |
 | `hermes pandora setup` | Download/verify the portable mpv (`--force`, `--url`) |
 | `hermes pandora capture` | PerimeterX fallback: listen for a session from your signed-in browser (`--port`, `--wait`, `--no-browser`) |
-| `hermes pandora import-session` | Store a session token copied from devtools (`--token`, `--csrf`, `--username`) |
+| `hermes pandora import-session` | Store a session token copied from devtools (`--token`, `--csrf`, `--username`, `--cookie NAME=VALUE`) |
 
 ---
 
@@ -318,8 +320,11 @@ from every profile, the saved session (`providers.pandora` in `auth.json`),
 the `PANDORA_*` values in `.env` and in the managed env layer,
 `plugin-data\pandora` (the mpv build, ~120 MB, plus diagnostics), the
 desktop half, and the plugin's registrations in each home's `config.yaml`.
-Close Hermes Desktop and run the full-wipe script shipped inside the plugin
-(the same relative path under any launch home):
+Close Hermes Desktop, stop the background gateway (`hermes gateway stop`, and
+`hermes -p <profile> gateway stop` for each profile with Pandora — closing the
+window leaves the gateway and its plugin host running), and run the full-wipe
+script shipped inside the plugin (the same relative path under any launch
+home):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File <profile>\plugins\pandora\scripts\full-wipe-pandora-plugin.ps1
@@ -330,9 +335,12 @@ It asks for confirmation, backs up every file it edits (`.bak-<timestamp>`),
 uninstalls the plugin from every profile on the machine, and stops the
 plugin's own mpv first (closing the Desktop window does not always stop the
 gateway, whose kill-on-close job keeps mpv alive) — if `PANDORA_MPV_PATH`
-points at a different mpv, stop that player first. Anything still locked (an
-open log) is listed; close Hermes Desktop and re-run (it is idempotent) to
-finish.
+points at a different mpv, stop that player first. The script re-launches
+itself from a `%TEMP%` copy, so it stays runnable even after deleting the tree
+that shipped it. Anything still locked is parked in
+`<home>\cache\plugin-pending-delete` and deleted at the next gateway start; if
+it cannot even park the tree, it names the leftovers, keeps the `%TEMP%` copy
+and exits non-zero — close Hermes and re-run that copy.
 
 **Removed the plugin with the trash icon or `hermes plugins remove` instead?**
 Those remove the plugin, its install record and the status-bar half (the
@@ -430,6 +438,15 @@ self-loads its package for this case; if you still see it, restart the gateway.
 logins. Run `hermes pandora capture`, open pandora.com signed in, and paste the
 printed snippet into the browser console; the session is handed to the plugin.
 `hermes pandora import-session --token <token>` does the same by hand.
+
+**"Session expired" / frequent re-sign-in** — the snippet also stores the
+`lithiumSSO:pandora.prod` cookie, the same long-lived SSO session cookie the
+official web app keeps (about a year, refreshed by use). While it is stored,
+the plugin renews its session passwordlessly, exactly like the web app — no
+password, no re-capture — and `hermes pandora status` shows
+`Renew: passwordless (SSO cookie)`. If that cookie lapses (long absence or a
+sign-out on pandora.com), renewals fall back to the stored password, or to one
+~2-minute re-capture for token-only setups.
 
 **"mpv is required for local playback"** — run `hermes pandora setup`, or set
 `PANDORA_MPV_PATH`. A failed download prints the URL and expected hash; override

@@ -166,12 +166,14 @@ def test_login_requires_credentials():
 
 
 def test_relogin_without_saved_credentials(monkeypatch):
+    monkeypatch.setattr(pandora_auth, "load_state", lambda: {})
     monkeypatch.setattr(pandora_auth, "_secret", lambda name, default="": "")
     with pytest.raises(pandora_auth.PandoraAuthRequiredError):
         pandora_auth.relogin()
 
 
 def test_relogin_with_placeholder_password_refuses(monkeypatch):
+    monkeypatch.setattr(pandora_auth, "load_state", lambda: {})
     secrets = {"PANDORA_EMAIL": "me@example.com", "PANDORA_PASSWORD": "***"}
     monkeypatch.setattr(pandora_auth, "_secret", lambda name, default="": secrets.get(name, ""))
     with pytest.raises(pandora_auth.PandoraAuthRequiredError) as exc:
@@ -180,6 +182,7 @@ def test_relogin_with_placeholder_password_refuses(monkeypatch):
 
 
 def test_relogin_calls_login(monkeypatch):
+    monkeypatch.setattr(pandora_auth, "load_state", lambda: {})
     secrets = {"PANDORA_EMAIL": "me@example.com", "PANDORA_PASSWORD": "real-pw"}
     monkeypatch.setattr(pandora_auth, "_secret", lambda name, default="": secrets.get(name, ""))
     state = {"auth_token": "tok-new"}
@@ -223,3 +226,156 @@ def test_auth_status_shape(monkeypatch):
 
 def test_signup_url_points_at_register_page():
     assert pandora_auth.SIGNUP_URL == "https://www.pandora.com/account/register"
+
+
+# ── passwordless re-mint (the web app's CACHED_LOGIN flow) ─────────────────
+
+def _browser_state(**overrides):
+    """State as stored by ``capture``/``import-session``: token + SSO cookie."""
+    state = {
+        "auth_token": "tok-old",
+        "csrf_token": "csrf-123",
+        "cookies": {
+            "csrftoken": "csrf-123",
+            "at": "tok-old",
+            "lithiumSSO:pandora.prod": "sso-1",
+        },
+        "username": "me@example.com",
+        "device_uuid": "dev-1",
+        "base_url": "https://www.pandora.com",
+        "auth_type": "browser",
+    }
+    state.update(overrides)
+    return state
+
+
+def test_remint_request_shape(monkeypatch):
+    seen = {}
+
+    class CapturingClient(FakeClient):
+        def post(self, url, json=None, headers=None):
+            seen["url"] = url
+            seen["json"] = json
+            seen["headers"] = headers
+            seen["cookies"] = {c.name: c.value for c in self.cookies.jar}
+            return httpx.Response(
+                200,
+                json={"entities": {"listeners": {"791": {"authToken": "tok-fresh"}}}},
+                request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(pandora_auth.httpx, "Client", CapturingClient)
+    monkeypatch.setattr(pandora_auth, "save_state", lambda state: None)
+    pandora_auth.remint_session(_browser_state())
+    # Same endpoint as a password login, minus the password.
+    assert seen["url"].endswith("/api/v1/auth/login")
+    assert "password" not in seen["json"]
+    assert seen["json"]["username"] == "me@example.com"
+    assert seen["json"]["redirectPath"] == "/"
+    assert seen["headers"]["X-AuthToken"] == "tok-old"
+    assert seen["headers"]["X-CsrfToken"] == "csrf-123"
+    # The SSO cookie rides along in the jar — the server validates against it.
+    assert seen["cookies"]["lithiumSSO:pandora.prod"] == "sso-1"
+
+
+def test_remint_success_updates_state(monkeypatch, fake_httpx):
+    fake_httpx(lambda url: httpx.Response(
+        200,
+        json={"entities": {"listeners": {"791": {"authToken": "tok-fresh"}}}},
+        request=httpx.Request("POST", url)))
+    captured = {}
+    monkeypatch.setattr(pandora_auth, "save_state",
+                        lambda state: captured.setdefault("state", state))
+    state = pandora_auth.remint_session(_browser_state())
+    assert state["auth_token"] == "tok-fresh"
+    # Session identity is preserved across the re-mint.
+    assert state["username"] == "me@example.com"
+    assert state["device_uuid"] == "dev-1"
+    assert state["auth_type"] == "browser"
+    # Cookie jar (incl. SSO cookie) is kept and rotated values are merged.
+    assert state["cookies"]["lithiumSSO:pandora.prod"] == "sso-1"
+    assert state["cookies"]["csrftoken"] == "csrf-123"
+    assert state["last_login"]
+    assert captured["state"] is state
+
+
+def test_remint_skips_without_sso_cookie(monkeypatch):
+    state = _browser_state()
+    del state["cookies"][pandora_auth.SSO_COOKIE_NAME]
+    with pytest.raises(pandora_auth.PandoraAuthError) as exc:
+        pandora_auth.remint_session(state)
+    assert exc.value.code == "pandora_remint_skipped"
+
+
+def test_remint_rejection_propagates(monkeypatch, fake_httpx):
+    # e.g. PerimeterX 403 or an expired SSO cookie — callers fall back.
+    fake_httpx(lambda url: httpx.Response(
+        403, json={"errorCode": 1215, "s2s": "high_score"},
+        request=httpx.Request("POST", url)))
+    with pytest.raises(pandora_auth.PandoraAuthError) as exc:
+        pandora_auth.remint_session(_browser_state())
+    assert exc.value.code == "pandora_remint_http_403"
+
+
+def test_relogin_remints_passwordlessly(monkeypatch, fake_httpx):
+    """Token-only install (no stored password): the re-mint is the renewal."""
+    monkeypatch.setattr(pandora_auth, "load_state", lambda: _browser_state())
+    fake_httpx(lambda url: httpx.Response(
+        200,
+        json={"entities": {"listeners": {"791": {"authToken": "tok-fresh"}}}},
+        request=httpx.Request("POST", url)))
+    password_calls = []
+    monkeypatch.setattr(pandora_auth, "login",
+                        lambda email, password, **kw: password_calls.append((email, password)))
+    state = pandora_auth.relogin()
+    assert state["auth_token"] == "tok-fresh"
+    assert password_calls == []  # no password login was attempted
+
+
+def test_relogin_remint_failure_falls_back_to_password(monkeypatch, fake_httpx):
+    secrets = {"PANDORA_EMAIL": "me@example.com", "PANDORA_PASSWORD": "real-pw"}
+    monkeypatch.setattr(pandora_auth, "_secret", lambda name, default="": secrets.get(name, ""))
+    monkeypatch.setattr(pandora_auth, "load_state", lambda: _browser_state())
+    fake_httpx(lambda url: httpx.Response(
+        403, json={"errorCode": 1215}, request=httpx.Request("POST", url)))
+    state = {"auth_token": "tok-pw"}
+    monkeypatch.setattr(pandora_auth, "login", lambda email, password, **kw: state)
+    assert pandora_auth.relogin() is state  # re-mint 403 → password login ran
+
+
+def test_relogin_remint_failure_without_credentials_requires_capture(monkeypatch, fake_httpx):
+    monkeypatch.setattr(pandora_auth, "load_state", lambda: _browser_state())
+    fake_httpx(lambda url: httpx.Response(
+        401, json={"message": "session expired"}, request=httpx.Request("POST", url)))
+    with pytest.raises(pandora_auth.PandoraAuthRequiredError) as exc:
+        pandora_auth.relogin()
+    assert exc.value.code == "pandora_relogin_credentials_missing"
+    assert "capture" in str(exc.value)
+
+
+def test_import_session_stores_captured_cookies(monkeypatch):
+    captured = {}
+    monkeypatch.setattr(pandora_auth, "save_state",
+                        lambda state: captured.setdefault("state", state))
+    state = pandora_auth.import_session(
+        "tok-imp", "csrf-imp", "me@example.com",
+        cookies={"lithiumSSO:pandora.prod": "sso-1", "at": "tok-imp", "_pxhd": "px-1"})
+    assert state["cookies"]["lithiumSSO:pandora.prod"] == "sso-1"
+    assert state["cookies"]["_pxhd"] == "px-1"
+    assert state["cookies"]["csrftoken"] == "csrf-imp"
+    assert state["csrf_token"] == "csrf-imp"
+    assert captured["state"]["auth_token"] == "tok-imp"
+
+
+def test_capture_snippet_collects_cookies():
+    snippet = pandora_auth.capture_snippet()
+    assert "document.cookie" in snippet
+    assert "cookies: cookies" in snippet
+
+
+def test_auth_status_reports_sso_cookie(monkeypatch):
+    monkeypatch.setattr(pandora_auth, "load_state", lambda: _browser_state())
+    assert pandora_auth.auth_status()["sso_cookie"] is True
+    state = _browser_state()
+    del state["cookies"][pandora_auth.SSO_COOKIE_NAME]
+    monkeypatch.setattr(pandora_auth, "load_state", lambda: state)
+    assert pandora_auth.auth_status()["sso_cookie"] is False

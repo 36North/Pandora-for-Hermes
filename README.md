@@ -82,7 +82,9 @@ toggle in that panel — the chip appears in the status bar.
 ### 4. Uninstall
 
 Uninstalling means removing everything the plugin left behind, not just the
-plugin itself. Close Hermes Desktop and run the full-wipe script shipped
+plugin itself. Close Hermes Desktop, stop the background gateway
+(`hermes gateway stop`; closing the window leaves it and its plugin host
+running), and run the full-wipe script shipped
 inside the plugin (`<profile>\plugins\pandora\scripts\full-wipe-pandora-plugin.ps1`):
 it uninstalls the plugin from every profile and deletes the saved session,
 the `PANDORA_*` credentials (including the managed env layer), the mpv build,
@@ -318,8 +320,11 @@ from every profile, the saved session (`providers.pandora` in `auth.json`),
 the `PANDORA_*` values in `.env` and in the managed env layer,
 `plugin-data\pandora` (the mpv build, ~120 MB, plus diagnostics), the
 desktop half, and the plugin's registrations in each home's `config.yaml`.
-Close Hermes Desktop and run the full-wipe script shipped inside the plugin
-(the same relative path under any launch home):
+Close Hermes Desktop, stop the background gateway (`hermes gateway stop`, and
+`hermes -p <profile> gateway stop` for each profile with Pandora — closing the
+window leaves the gateway and its plugin host running), and run the full-wipe
+script shipped inside the plugin (the same relative path under any launch
+home):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File <profile>\plugins\pandora\scripts\full-wipe-pandora-plugin.ps1
@@ -330,9 +335,12 @@ It asks for confirmation, backs up every file it edits (`.bak-<timestamp>`),
 uninstalls the plugin from every profile on the machine, and stops the
 plugin's own mpv first (closing the Desktop window does not always stop the
 gateway, whose kill-on-close job keeps mpv alive) — if `PANDORA_MPV_PATH`
-points at a different mpv, stop that player first. Anything still locked (an
-open log) is listed; close Hermes Desktop and re-run (it is idempotent) to
-finish.
+points at a different mpv, stop that player first. The script re-launches
+itself from a `%TEMP%` copy, so it stays runnable even after deleting the tree
+that shipped it. Anything still locked is parked in
+`<home>\cache\plugin-pending-delete` and deleted at the next gateway start; if
+it cannot even park the tree, it names the leftovers, keeps the `%TEMP%` copy
+and exits non-zero — close Hermes and re-run that copy.
 
 **Removed the plugin with the trash icon or `hermes plugins remove` instead?**
 Those remove the plugin, its install record and the status-bar half (the

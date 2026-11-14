@@ -178,6 +178,12 @@ def setup_parser(parser) -> None:  # noqa: ANN001 - argparse subparser
                                 help="csrftoken cookie value (optional but recommended)")
     import_session.add_argument("--username", default="",
                                 help="Account email/username for display (optional)")
+    import_session.add_argument("--cookie", action="append", default=[],
+                                metavar="NAME=VALUE",
+                                help="Extra cookie to store, repeatable — e.g. "
+                                     "--cookie 'lithiumSSO:pandora.prod=...'. "
+                                     "Storing that SSO cookie makes session "
+                                     "renewals passwordless.")
 
     status = sub.add_parser("status", help="Show Pandora login and player status")
 
@@ -318,17 +324,26 @@ def cmd_capture(args) -> int:
     token = str(payload.get("auth_token") or "").strip()
     csrf = str(payload.get("csrf_token") or "").strip()
     username = str(payload.get("username") or "").strip() or pandora_auth._secret("PANDORA_EMAIL")
+    cookies_raw = payload.get("cookies")
+    cookies = {str(k): str(v) for k, v in cookies_raw.items()
+               if isinstance(v, (str, int, float))} if isinstance(cookies_raw, dict) else {}
     if not token:
         print(f"Received a payload without an auth token: {payload!r}")
         return 1
 
     try:
-        pandora_auth.import_session(token, csrf, username)
+        pandora_auth.import_session(token, csrf, username, cookies=cookies)
     except PandoraAuthError as exc:
         print(f"Storing the session failed: {exc}")
         return 1
 
     print(f"\nSession received and stored (user: {username or 'unknown'}).")
+    if cookies.get(pandora_auth.SSO_COOKIE_NAME):
+        print("  SSO cookie captured — renewals are now passwordless "
+              "(valid ~1 year, refreshed by use).")
+    else:
+        print("  Note: no SSO cookie in the payload — renewals will fall back "
+              "to saved credentials.")
     _verify_session()
     print("  Enable the toolset once: hermes tools enable pandora")
     return 0
@@ -338,6 +353,14 @@ def cmd_import_session(args) -> int:
     token = (getattr(args, "token", "") or pandora_auth._secret("PANDORA_AUTH_TOKEN") or "").strip()
     csrf = (getattr(args, "csrf", "") or pandora_auth._secret("PANDORA_CSRF_TOKEN") or "").strip()
     username = (getattr(args, "username", "") or pandora_auth._secret("PANDORA_EMAIL") or "").strip()
+    cookies: dict[str, str] = {}
+    for item in getattr(args, "cookie", None) or []:
+        if "=" not in item:
+            print(f"Ignoring malformed --cookie (expected NAME=VALUE): {item}")
+            continue
+        name, value = item.split("=", 1)
+        if name.strip() and value.strip():
+            cookies[name.strip()] = value.strip()
     if not token:
         print("No session token provided.")
         print("  Pass --token <loginAuthToken> (from devtools → Application → Local Storage),")
@@ -346,11 +369,13 @@ def cmd_import_session(args) -> int:
     if not csrf:
         print("  Note: no --csrf given; the csrftoken cookie will be re-derived on first use.")
     try:
-        pandora_auth.import_session(token, csrf, username)
+        pandora_auth.import_session(token, csrf, username, cookies=cookies)
     except PandoraAuthError as exc:
         print(f"Import failed: {exc}")
         return 1
     print(f"Session imported (user: {username or 'unknown'}).")
+    if cookies.get(pandora_auth.SSO_COOKIE_NAME):
+        print("  SSO cookie stored — renewals are now passwordless.")
     _verify_session()
     print("  Enable the toolset once: hermes tools enable pandora")
     return 0
@@ -366,6 +391,10 @@ def cmd_status(args) -> Optional[int]:
     print(f"  Account:  {status['username']}")
     auth_type = status.get("auth_type") or "unknown"
     print(f"  Auth:     {auth_type}{' (browser fallback)' if auth_type == 'browser' else ''}")
+    if status.get("sso_cookie"):
+        print("  Renew:    passwordless (SSO cookie) until it expires — ~1 yr, refreshed by use")
+    else:
+        print("  Renew:    saved credentials (no SSO cookie captured)")
     print(f"  Creds:    {pandora_auth.credential_source()}")
     print(f"  Device:   {status['device_uuid']}")
     print(f"  Login at: {status['last_login']}")

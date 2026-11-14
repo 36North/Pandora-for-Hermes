@@ -454,3 +454,241 @@ Pending (next actions, in order):
       playbook forbids a full-wipe utility inside `subdir` (a packaged copy is
       deleted by the uninstall it exists for, which a tester hit). Docs now
       download the raw file from `main`; the script is location-independent.
+
+## 10. Keychain credential storage (PLANNED 2026-11-13 — not started; DEMOTED to fallback — see §11)
+
+Goal: stop persisting PANDORA_PASSWORD in plaintext in profile `.env`
+(spotted in the 2026-11-13 audit: 6 plaintext copies incl. 5 stale `.bak`
+files, plus a `CodexSandboxUsers` read ACE on the profile dirs) while keeping
+the UX identical: `hermes pandora login` getpass flow, automatic re-login on
+401, `status` provenance line.
+
+### Why the password must exist at all
+Pandora has no listener OAuth: login is always email+password
+(`/api/v1/auth/login`), sessions expire on ~4 h inactivity, and PerimeterX
+intermittently blocks scripted logins → credentials must resolve
+non-interactively at any time. Spotify's PKCE model is NOT available here;
+the goal is "password out of plaintext files", not "no password anywhere".
+
+### What Hermes core already provides (verified in source, Nov 2026)
+- `agent/secret_sources/` — pluggable external secret sources; builtins:
+  OnePassword (`op`), Bitwarden Secrets Manager (`bws`), `command` helper
+  (POSIX-only — resolves nothing on Windows). Config: `secrets:` in
+  config.yaml (mapped: `env: {PANDORA_PASSWORD: "op://..."}` or bulk
+  KEY=VALUE blob). Values merge into the per-profile scope in
+  `build_profile_secret_scope()` → `get_secret()`; provenance via
+  `secret_source_label()` — `pandora_auth.credential_source()` ALREADY
+  prints `(from <source>)`, and plugin.yaml already advertises "or your
+  secret source". **Zero-code option: a user with 1P/BW maps the var and
+  deletes the `.env` lines.**
+- `agent/vault_keychain.py` — OS keychain wrapper over the `keyring` package
+  (Windows Credential Manager / macOS Keychain / KWallet). Refuses
+  non-keychain backends (`keyring.backends.fail|null`, `keyrings.alt`) and
+  raises `KeychainUnavailable`; `keyring` is the optional `keychain` extra
+  (NOT installed in the agent venv on this machine).
+- `PluginContext.register_secret_source()` — catalog plugins register their
+  own `SecretSource` (name/shape/config_schema/fetch; never raises, never
+  prompts; wall-clock timeout enforced) with NO core change.
+- Vault (`agent/vault_store.py`): encrypted local vault, key in file
+  (default; same boundary as `.env`) or OS keychain (`vault.key_storage:
+  keychain`) — workable but a bespoke read path; the keychain SOURCE is the
+  cleaner seam.
+
+### History (do not regress)
+710135a originally stored the password in a Windows DPAPI blob → removed by
+4de1548 in the secret-scope unification ("credentials resolve ONLY through
+Hermes's secret scope"). Below is the cross-platform successor (keyring,
+not a raw DPAPI blob) and keeps the single-resolution-path principle.
+
+### Recommended design: plugin-registered OS-keychain secret source
+1. New `pandora/pandora_keychain_source.py`: `SecretSource` subclass,
+   `name="keychain"`, `shape="mapped"`
+   (`secrets: keychain: {enabled: true, env: {PANDORA_PASSWORD: <account>}}`).
+   `fetch()`: `keyring.get_password(service, account)` per mapped var;
+   guards copied from `agent/vault_keychain.py` (ImportError / non-OS
+   backend / no answer → shaped `FetchResult` failure, never raise/prompt).
+   Entry coordinates: service `"Hermes pandora"`, account = email → ONE
+   entry shared by all profiles of the same OS user (one login covers all
+   profiles, like the managed layer did; keychain is per-OS-user).
+   Registered via `ctx.register_secret_source()` in the plugin entrypoint.
+2. `save_credentials()`: keychain reachable → store there and
+   `remove_env_value` the `.env` lines; else current `.env` behavior.
+   `hermes pandora login` gains `--save-to keychain|env|auto` (default
+   auto). `credential_source()` reports `keychain` / `env (...)` / `none`.
+3. `relogin()`: unchanged — `get_secret()` resolves the keychain value
+   through the hydrated scope; no in-process keyring reads.
+4. Migration: first `status`/`login` after upgrade notices `.env`-stored
+   creds + available keychain → one-liner; `hermes pandora migrate` (or y
+   at the prompt) writes the keychain entry and deletes the `.env` lines.
+5. `logout --clear-credentials` and the wipe script also delete the keychain
+   entry (suppress `PasswordDeleteError`).
+6. Deps: prefer LAZY `import keyring` on the keychain path only (core's
+   pattern; no new hard dependency for catalog installers) — document
+   `hermes pm install --extra keychain` in the README keychain section.
+   Headless Linux (no Secret Service) → `.env` fallback, as today.
+7. Tests: fake keyring backend (mapped shape, read/write/delete), guard
+   cases (no keyring package, fail backend, login-time fallback to .env),
+   migration, wipe cleanup, end-to-end scope hydration
+   (`build_profile_secret_scope` with the source applied).
+
+### Security properties (calibrated, for the docs)
+- No plaintext password on disk: closes sync/backup/copy/stale-`.bak`
+  leaks and file-read paths by other local principals (e.g. the
+  `CodexSandboxUsers` ACE found 2026-11-13). At rest on Windows the entry
+  is DPAPI-protected inside Credential Manager.
+- Code running as the SAME OS user can still read it via the keyring API —
+  the process-level boundary is unchanged (same as `.env` today); the store
+  raises the bar for file-level leaks, and the OS-keychain variant adds
+  per-OS-user isolation for multi-user boxes.
+- Escape hatch stays documented: capture-only (`hermes pandora capture`,
+  no stored password at all) costs a manual re-capture per ~4 h inactivity.
+
+### Open questions (resolve before implementation)
+1. Scoped source registration from a CATALOG plugin: how the config section
+   name interacts with `secrets:` when the source is plugin-scoped —
+   scratch-test in a dev profile before writing the source class.
+2. Lazy import vs hard `keyring` dep (see item 6) — check what
+   `plugins install --yes-deps` does with optional deps.
+3. Fetch is once per process per home: a password rotated in the keychain
+   mid-session applies after the next gateway restart (acceptable; document).
+4. (Moot as primary: ToS constraint below rules out third-party PMs. The
+   keychain design itself remains the fallback if token-only UX is
+   rejected.)
+
+## 11. ToS constraint + token-only design + 48h token-lifetime experiment (2026-11-13/14)
+
+### Constraint (user-stated, 2026-11-13)
+Pandora ToS: credentials must NOT be stored with a third party.
+- Rules out the `op`/`bws` secret-source options entirely.
+- OS keychain (§10) is LOCAL/first-party (Windows Credential Manager,
+  DPAPI-protected) — still ToS-compliant, but no longer the preferred shape.
+- Strongest position: **store no password at all** — session token only.
+  A session token is the same class of material the official web app keeps
+  in localStorage; it is revocable (sign out on pandora.com) and is not an
+  account credential (email/password) under any reasonable ToS reading.
+
+### Primary design: token-only (no password stored anywhere)
+1. Primary auth = `hermes pandora capture` (existing flow): user signs in
+   in their own browser; plugin copies `loginAuthToken` + `csrftoken`
+   (Lithium SSO cookies) from localStorage/cookies. Password is typed into
+   pandora.com only — never seen or stored by any tool.
+2. Keep-alive: scheduled lightweight API ping (e.g. listenerTemplate)
+   ~every 3h while the gateway/machine is ON — resets Pandora's
+   inactivityTimeout (14400 s per the plugin docstring from an earlier
+   probe) so the session stays alive indefinitely while the machine is up.
+   (Web app equivalent: an open tab polls the API continuously.)
+3. Failure mode: machine off/idle > ~4h → stored token stale (401) → next
+   action prompts ONE re-capture (~2 min in the user's own browser). This
+   is the honest cost of token-only; it mirrors the web app, whose own
+   sessions also expire and ask for re-login after long absences.
+4. `logout`/wipe deletes the stored token; signing out on pandora.com
+   revokes it server-side.
+
+### Evidence gathered 2026-11-13/14 (calibrated)
+- tinker log: 5 password re-logins in one day (00:30, 01:26, 09:43, 11:57,
+  13:46 local) — API password-flow tokens demonstrably do not survive
+  multi-hour inactivity on this box.
+- Baseline probe 00:19 UTC: token obtained 21:46 UTC (2.7 h old) →
+  listenerTemplate HTTP 200 (token alive at 2.7 h).
+- Fresh (no-login) browser probe of pandora.com: auth via SESSION cookies
+  (`lithiumSSO:pandora.prod`, csrftoken = session cookie) + PerimeterX
+  device cookies (`_px3`, `pxcts`, `_pxvid`); NO long-lived persisted auth
+  cookie — so the web app's "stays signed in" also relies on live
+  sessions/localStorage, and long absence there means re-login too.
+  (User's real Chrome profile was locked/running — could not read their
+  actual localStorage token age; the +26 h probe below covers the
+  equivalent question on the API side.)
+- UNVERIFIED: whether inactivityTimeout invalidates the AUTH TOKEN or only
+  the playback-device state (the 401s we see could be the latter). The
+  48 h experiment distinguishes: token 401s at +7 h (machine on) ⇒ token
+  itself dies on inactivity; token OK at +26 h ⇒ device-state theory and
+  keep-alive is less critical.
+
+### DISCOVERY 2026-11-14: how the web app actually stays signed in (answers the token question)
+Read from the user's real Chrome profile on disk (Cookies DB + localStorage
+LevelDB; browser was closed) + the public SPA bundles (web-app, d_listener):
+- Chrome holds `lithiumSSO:pandora.prod` cookie valid to **2027-12-19**
+  (~13 months; re-stamped on every visit — user's sign-in check today
+  refreshed it at 01:03 UTC), plus `at` (1 month), `wrt`/`_pxhd` (1 yr).
+- Chrome's localStorage `loginAuthToken` was **GONE** (only XTAB player-state
+  keys remain) — and the user is STILL signed in on the web. The derived
+  API token dies (as our API probes show, ~4 h inactivity); the SSO cookie
+  is the long-lived credential and silently re-mints a fresh token.
+- SPA `authenticateListener()` (d_listener chunk) login ladder:
+  accessToken → deviceLogin → anonymous → registered `v1/auth/login` call
+  where `isReauth` = RE_AUTH or `!password && authToken` = **CACHED_LOGIN**
+  (PASSWORDLESS re-mint from the stored authToken, validated server-side
+  against the SSO session in the request cookies) else MANUAL_LOGIN.
+- The plugin's capture flow copies `loginAuthToken` + `csrftoken`/`at`/`wrt`/
+  `_pxhd` but **NOT `lithiumSSO:pandora.prod`** — that omission is exactly
+  why the plugin dies in hours while the web app doesn't.
+
+### REVISED primary design: SSO-cookie token-only (no password anywhere)
+1. `hermes pandora capture` additionally stores the
+   `lithiumSSO:pandora.prod` cookie (name contains ':' — check the cookie
+   filter doesn't drop it) alongside the existing cookies + authToken.
+2. `relogin()` on 401: FIRST try the CACHED_LOGIN re-mint — a passwordless
+   `v1/auth/login` (or the exact SPA `R` call shape) sending the stored
+   authToken in X-AuthToken + the SSO cookie. Success = new authToken,
+   saved, zero user interaction — parity with the web app.
+3. Re-mint fails (SSO cookie expired/revoked) → prompt ONE manual capture
+   (~2 min in the user's browser). SSO lifetime ≈ 1 yr from last use,
+   refreshed on use → for active users this is effectively never.
+4. Keep-alive pings are now OPTIONAL (the SSO-backed re-mint covers token
+   expiry); the ~4 h inactivity figure only bounds how stale the token may
+   get between re-mints.
+5. ToS position: strongest possible — no account credentials stored; only
+   first-party session artifacts (SSO cookie + token), both revocable by
+   signing out on pandora.com; identical to what the official web app stores.
+
+### IMPLEMENTED 2026-11-14 (green-lit: "Do tests, then implement if it works")
+Tests first: baseline suite 109/109 green; after implementation 119/119
+green (10 new: re-mint request shape / state update / skip / rejection,
+relogin ordering — token-only re-mint, re-mint→password fallback,
+re-mint→capture prompt —, import-session cookies, snippet cookie
+collection, status SSO flag).
+- `pandora_auth.remint_session()`: mirrors the SPA's CACHED_LOGIN —
+  POST /api/v1/auth/login, body {username, redirectPath} (NO password),
+  X-AuthToken = stored token, X-CsrfToken from the stored jar, full stored
+  cookie jar (incl. `lithiumSSO:pandora.prod`) seeded on the httpx
+  client. Verified httpx 0.28.1 round-trips ':'-named cookies (set /
+  Cookie header / Set-Cookie extraction). Success → state updated
+  (fresh token, merged rotated jar, timestamps) and saved; failure codes
+  pandora_remint_http_* / _network / _no_token / _skipped.
+- `relogin()` order is now: (1) passwordless re-mint (token + SSO cookie
+  present in state) → (2) stored email/password from the secret scope →
+  (3) RequiredError pointing at `hermes pandora login` / `capture`.
+  Legacy states (no SSO cookie) behave exactly as before.
+- Capture snippet now collects every JS-readable cookie (the SSO cookie is
+  NOT HttpOnly — verified is_httponly=0 in the user's Chrome Cookies DB)
+  and POSTs them; `import-session` gained repeatable `--cookie NAME=VALUE`
+  for manual copies; `status` prints a Renew line (passwordless vs saved
+  credentials).
+- CLI verified on the live profile: `hermes -p tinker pandora status`
+  reports "Renew: saved credentials (no SSO cookie captured)" for the
+  existing pre-SSO state — unchanged behavior until the user captures
+  with the new snippet; `import-session --help` shows `--cookie`.
+
+### Live verification still owed (at the user's next capture)
+One real 401 → re-mint round trip (tinker) to confirm pandora.com accepts
+the exact payload (username + X-AuthToken + SSO cookie, no password) and
+re-stamps token/cookie state; watch for a PerimeterX 403 on the scripted
+re-mint (the fallback chain handles it, but the frequency is unknown).
+The 48 h frozen-token probes still measure the RAW token lifetime
+(informs how often re-mints would be needed if SSO is absent).
+
+### 48h token-lifetime experiment (IN PROGRESS — no implementation)
+- `token_lifetest/`: `snapshot.json` (token/csrf/cookies frozen 00:19 UTC,
+  chmod 600), `probe.py` (read-only listenerTemplate with the FROZEN token
+  — never re-logs in), `results.log`.
+- Cron one-shots (rob profile, no_agent, catch_up=true, deliver=origin):
+  `pandora token probe +7h`, `pandora token probe +26h`.
+- On completion: delete `snapshot.json`; judge primary vs fallback design
+  from data: if the token survives the overnight off-window (+26 h),
+  token-only needs re-capture only after ~4 h+ away → capture + keep-alive
+  is the whole design; if it dies, keep-alive must be mandatory and the
+  keychain fallback (§10) becomes the zero-friction alternative.
+- Open question for the user: on pandora.com in the browser, how often do
+  you actually get signed out? (Lived experience of web-session longevity
+  — the best proxy for captured-token longevity, since capture copies the
+  exact token the web app uses.)

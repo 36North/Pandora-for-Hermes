@@ -1,4 +1,4 @@
-"""Pandora authentication: email+password login, session-token store, re-login.
+"""Pandora authentication: session store, passwordless re-mint, re-login.
 
 Pandora has no public developer OAuth for listeners, so this plugin logs in the
 same way the pandora.com web player does:
@@ -12,17 +12,33 @@ The response carries the listener auth token at
 ``X-AuthToken``). The legacy ``/api/v1/listener/emailPassword`` endpoint is
 DEAD (always returns ``200 {}`` with no session) — do not use it.
 
+Session renewal is **passwordless** — exactly what the web app does. The
+SPA's cached token (localStorage ``loginAuthToken``) is short-lived; when
+it expires the SPA re-auths with ``CACHED_LOGIN``: the same
+``/api/v1/auth/login`` call **without a password**, carrying the stored
+token in ``X-AuthToken`` and the long-lived ``lithiumSSO:pandora.prod``
+SSO cookie (~1 year, re-stamped by Pandora on each visit). The web app's
+real persistence is that cookie, not the localStorage token. The plugin
+mirrors the call in ``remint_session()``; ``relogin()`` tries it first,
+then stored email/password, then asks for a fresh ``hermes pandora
+capture``. The SSO cookie is not HttpOnly, so the capture snippet can read
+it from ``document.cookie``; manual copies go through
+``hermes pandora import-session --cookie NAME=VALUE``. A token-only
+install (no stored password) therefore needs no password at all — only a
+~yearly re-capture at most.
+
 PerimeterX: Pandora fronts ``/api/v1/auth/login`` with PerimeterX bot
 detection. Headless attempts usually get through, but when they do not the
-API answers 403 (``errorCode 1215 s2s_high_score``). The fallback is a
-one-time sign-in in the user's real browser:
+API answers 403 (``errorCode 1215 s2s_high_score``) — for both password
+logins and re-mints. The fallback is a one-time sign-in in the user's real
+browser:
 
 - ``hermes pandora capture`` starts a loopback listener (127.0.0.1:18642) and
   prints a browser-console snippet; the signed-in browser POSTs the token +
-  csrftoken, and the plugin stores them; or
-- ``hermes pandora import-session --token ... --csrf ...`` stores values
-  copied from devtools (Application → Local Storage, the ``loginAuthToken``
-  state key; Network → any request's ``X-CsrfToken`` header).
+  csrftoken + cookies, and the plugin stores them; or
+- ``hermes pandora import-session --token ... --csrf ... [--cookie ...]``
+  stores values copied from devtools (Application → Local Storage, the
+  ``loginAuthToken`` state key; Application → Network → Cookies).
 
 Credentials flow ONLY through Hermes's secret scope
 (``agent.secret_scope.get_secret``): the active profile's ``.env``, any
@@ -33,14 +49,16 @@ profile's files. ``hermes pandora login`` persists the values into the
 ACTIVE profile's scope via ``hermes_cli.config.save_env_value`` (Hermes's
 own ``.env`` writer, which also refreshes the scope cache); a value placed
 in the managed layer instead is visible to every profile, so one login
-serves all of them.
+serves all of them. With a captured SSO cookie the password is optional:
+renewals succeed without it.
 
-Session state (token, PerimeterX cookie jar, device id) lives in the ACTIVE
-profile's ``auth.json`` under ``providers.pandora`` (same convention as the
-official Spotify plugin). Because credentials resolve from the profile's
-scope, a profile with no stored session self-heals on first use: the next
-call re-logs in automatically (Pandora's ``inactivityTimeout`` is 14400 s =
-4 h).
+Session state (token, SSO + PerimeterX cookie jar, device id) lives in the
+ACTIVE profile's ``auth.json`` under ``providers.pandora`` (same convention
+as the official Spotify plugin). Because credentials resolve from the
+profile's scope, a profile with no stored session self-heals on first use:
+the next call re-auths automatically (passwordless re-mint while the SSO
+cookie is alive, otherwise from stored credentials — Pandora's
+``inactivityTimeout`` is 14400 s = 4 h for a plain token).
 """
 
 from __future__ import annotations
@@ -57,6 +75,12 @@ logger = logging.getLogger(__name__)
 PROVIDER = "pandora"
 DEFAULT_BASE_URL = "https://www.pandora.com"
 LOGIN_PATH = "/api/v1/auth/login"
+# The web app's long-lived SSO session cookie (~1 year, re-stamped per visit).
+# The passwordless CACHED_LOGIN re-mint is validated against it. Not HttpOnly,
+# so the capture snippet can read it from document.cookie; Chrome's cookie
+# store percent-encodes the ':' (lithiumSSO%3Apandora.prod) but the wire name
+# is the literal one below.
+SSO_COOKIE_NAME = "lithiumSSO:pandora.prod"
 SIGNIN_URL = "https://www.pandora.com/account/sign-in"
 SIGNUP_URL = "https://www.pandora.com/account/register"
 DOCS_URL = "https://github.com/36North/Pandora-for-Hermes"
@@ -91,10 +115,20 @@ CAPTURE_CONSOLE_SNIPPET = """\
     return;
   }
   const csrf = ((document.cookie.match(/csrftoken=([^;]+)/) || [])[1]) || "";
+  // Every JS-readable cookie — in particular lithiumSSO:pandora.prod (the
+  // long-lived SSO session cookie, not HttpOnly) that makes future renewals
+  // passwordless, plus the PerimeterX/anti-bot cookies.
+  const cookies = {};
+  for (const part of document.cookie.split(/;\\s*/)) {
+    const i = part.indexOf("=");
+    if (i > 0) {
+      try { cookies[decodeURIComponent(part.slice(0, i))] = decodeURIComponent(part.slice(i + 1)); } catch (e) { }
+    }
+  }
   fetch("http://127.0.0.1:__PORT__/capture", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ auth_token: token, csrf_token: decodeURIComponent(csrf), username: username }),
+    body: JSON.stringify({ auth_token: token, csrf_token: decodeURIComponent(csrf), username: username, cookies: cookies }),
   })
     .then((r) => r.text())
     .then((t) => alert("Session sent to Hermes: " + t))
@@ -247,6 +281,7 @@ def auth_status() -> dict[str, Any]:
         "device_uuid": state.get("device_uuid") or device_uuid(),
         "last_login": state.get("last_login") or "",
         "auth_type": str(state.get("auth_type") or ""),
+        "sso_cookie": bool((state.get("cookies") or {}).get(SSO_COOKIE_NAME)),
         "base_url": base_url(),
         "login_command": "hermes pandora login",
     }
@@ -418,30 +453,154 @@ def login(username: str, password: str, *, timeout: float = 30.0) -> dict[str, A
     return state
 
 
-def relogin(*, timeout: float = 30.0) -> dict[str, Any]:
-    """Renew the session from credentials in the profile's secret scope (no prompt).
+def remint_session(state: dict[str, Any], *, timeout: float = 30.0) -> dict[str, Any]:
+    """Passwordless session re-mint — the web app's own CACHED_LOGIN flow.
 
-    Sessions expire after Pandora's inactivityTimeout (~4 h), so this runs
-    whenever a 401 hits. A masked/placeholder password (e.g. ``***``) is
-    detected up front: re-logging in with it would just fail with a
-    confusing "invalid password" error.
+    Mirrors what pandora.com does when its cached ``loginAuthToken`` has
+    expired: ``POST /api/v1/auth/login`` with **no password** — the stored
+    token goes in ``X-AuthToken`` and the long-lived
+    ``lithiumSSO:pandora.prod`` SSO cookie (stored alongside the token by
+    ``capture`` / ``import-session``) is what the server validates against.
+    On success the state is updated with the fresh token, the rotated
+    cookie jar and new timestamps, and persisted.
+
+    Raises :class:`PandoraAuthError` when the re-mint cannot or did not
+    succeed (``pandora_remint_skipped`` when the material is missing,
+    ``pandora_remint_*`` otherwise) so callers can fall back to the
+    password flow.
     """
+    state = dict(state or {})
+    token = str(state.get("auth_token") or "").strip()
+    cookies = {str(k): str(v) for k, v in (state.get("cookies") or {}).items() if v}
+    if not token or SSO_COOKIE_NAME not in cookies:
+        raise PandoraAuthError(
+            "Passwordless re-mint needs both the session token and the "
+            f"{SSO_COOKIE_NAME} SSO cookie — stored by `hermes pandora capture` "
+            "or `hermes pandora import-session --cookie`.",
+            code="pandora_remint_skipped")
+    username = str(state.get("username") or "").strip() or _secret("PANDORA_EMAIL")
+    url = f"{base_url()}{LOGIN_PATH}"
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Origin": base_url(),
+        "Referer": f"{base_url()}/account/sign-in",
+    }
+    try:
+        with httpx.Client(follow_redirects=True, timeout=timeout, headers=headers) as client:
+            for name, value in cookies.items():
+                try:
+                    client.cookies.set(name, value, domain=".pandora.com")
+                except Exception:
+                    pass
+            csrf = cookies.get("csrftoken") or str(state.get("csrf_token") or "")
+            body: dict[str, str] = {"redirectPath": "/"}
+            if username:
+                body["username"] = username
+            extra = {"X-AuthToken": token}
+            if csrf:
+                extra["X-CsrfToken"] = csrf
+            try:
+                response = client.post(url, json=body, headers=extra)
+            except httpx.HTTPError as exc:
+                raise PandoraAuthError(
+                    f"Could not reach Pandora ({type(exc).__name__}: {exc})",
+                    code="pandora_remint_network") from exc
+            jar = {c.name: c.value for c in client.cookies.jar}
+    except httpx.HTTPError as exc:
+        raise PandoraAuthError(
+            f"Could not reach Pandora ({type(exc).__name__}: {exc})",
+            code="pandora_remint_network") from exc
+
+    status_code = response.status_code
+    if status_code in (400, 401, 403):
+        detail = _error_message(response)
+        raise PandoraAuthError(
+            f"Pandora rejected the passwordless re-mint (HTTP {status_code})"
+            f"{f' ({detail})' if detail else ''}.",
+            code=f"pandora_remint_http_{status_code}")
+    if status_code >= 400:
+        raise PandoraAuthError(
+            f"Pandora re-mint failed (HTTP {status_code}): {_error_message(response)}",
+            code=f"pandora_remint_http_{status_code}")
+    try:
+        payload = response.json()
+    except Exception:
+        payload = None
+    new_token = _extract_token(payload)
+    if not new_token:
+        raise PandoraAuthError(
+            "Pandora re-mint returned no session token.",
+            code="pandora_remint_no_token")
+
+    now = datetime.now(timezone.utc).isoformat()
+    merged = dict(cookies)
+    merged.update({k: v for k, v in jar.items() if v})
+    updated = dict(state)
+    updated["auth_token"] = new_token
+    updated["cookies"] = merged
+    csrf_now = merged.get("csrftoken") or str(updated.get("csrf_token") or "")
+    if csrf_now:
+        updated["csrf_token"] = csrf_now
+    if not str(updated.get("username") or "").strip() and username:
+        updated["username"] = username
+    updated["obtained_at"] = now
+    updated["last_login"] = now
+    save_state(updated)
+    logger.info("Pandora session re-minted (passwordless) for %s",
+                updated.get("username") or "unknown user")
+    return updated
+
+
+def relogin(*, timeout: float = 30.0) -> dict[str, Any]:
+    """Renew the session without user interaction.
+
+    Tries, in order:
+
+    1. **Passwordless re-mint** — the same CACHED_LOGIN call the web app
+       makes when its cached token expires: stored token + SSO cookie, no
+       password. Works while the captured ``lithiumSSO:pandora.prod``
+       cookie is alive (~1 year, refreshed by use), so token-only
+       installs need no password and no re-capture for that long.
+    2. **Stored email/password** from the profile's secret scope — the
+       legacy path, and the only one left when no SSO cookie was captured.
+    3. Nothing left → the user must run ``hermes pandora login`` or
+       ``hermes pandora capture`` (capture also stores the SSO cookie,
+       which makes future renewals passwordless).
+
+    A masked/placeholder password (e.g. ``***``) is detected up front:
+    re-logging in with it would just fail with a confusing "invalid
+    password" error.
+    """
+    state = load_state()
+    if state.get("auth_token") and (state.get("cookies") or {}).get(SSO_COOKIE_NAME):
+        try:
+            return remint_session(state, timeout=timeout)
+        except PandoraAuthError as exc:
+            logger.info("Pandora re-mint failed (%s); trying stored credentials", exc.code)
     email = _secret("PANDORA_EMAIL")
     password = _secret("PANDORA_PASSWORD")
-    if not email or not password:
-        raise PandoraAuthRequiredError(
-            "Pandora session expired and no saved credentials were found in this "
-            "profile's secret scope. Run `hermes pandora login` here, or put "
-            "PANDORA_EMAIL/PANDORA_PASSWORD in the managed env layer to cover "
-            "all profiles.",
-            code="pandora_relogin_credentials_missing", relogin_required=True)
-    if password.strip() in {"***", "REDACTED"}:
-        raise PandoraAuthRequiredError(
-            "Pandora session expired and the saved password is a masked placeholder "
-            "(***), so it cannot be used to re-login. Run `hermes pandora login` "
-            "and enter the real password when prompted.",
-            code="pandora_password_placeholder", relogin_required=True)
-    return login(email, password, timeout=timeout)
+    if email and password:
+        if password.strip() in {"***", "REDACTED"}:
+            raise PandoraAuthRequiredError(
+                "Pandora session expired and the saved password is a masked placeholder "
+                "(***), so it cannot be used to re-login. Run `hermes pandora login` "
+                "and enter the real password when prompted.",
+                code="pandora_password_placeholder", relogin_required=True)
+        try:
+            return login(email, password, timeout=timeout)
+        except PandoraAuthError as exc:
+            logger.info("Pandora password login failed (%s); no further fallback", exc.code)
+    raise PandoraAuthRequiredError(
+        "Pandora session expired and no saved credentials were found in this "
+        "profile's secret scope. Run `hermes pandora login` here, or put "
+        "PANDORA_EMAIL/PANDORA_PASSWORD in the managed env layer to cover "
+        "all profiles. For a token-only setup, run `hermes pandora capture` "
+        "from your signed-in browser tab (it also stores the SSO cookie that "
+        "keeps future renewals passwordless).",
+        code="pandora_relogin_credentials_missing", relogin_required=True)
 
 
 def resolve_credentials(*, force_relogin: bool = False) -> dict[str, Any]:
@@ -455,25 +614,35 @@ def resolve_credentials(*, force_relogin: bool = False) -> dict[str, Any]:
     return relogin()
 
 
-def import_session(token: str, csrf_token: str = "", username: str = "") -> dict[str, Any]:
+def import_session(token: str, csrf_token: str = "", username: str = "",
+                   cookies: dict[str, Any] | None = None) -> dict[str, Any]:
     """Store a session obtained outside the headless flow (browser fallback).
 
     Used by ``hermes pandora import-session`` and by the loopback capture
-    listener started by ``hermes pandora capture``.
+    listener started by ``hermes pandora capture``. ``cookies`` carries the
+    extra cookies the browser sent (notably the long-lived
+    ``lithiumSSO:pandora.prod`` SSO cookie, which is what makes later
+    renewals passwordless); ``csrf_token`` is folded into that jar as
+    ``csrftoken``.
     """
     token = (token or "").strip()
     if not token:
         raise PandoraAuthError(
             "A Pandora session token is required (auth_token).",
             code="pandora_import_no_token", relogin_required=True)
-    now = datetime.now(timezone.utc).isoformat()
-    cookies = {}
+    cookie_map: dict[str, str] = {}
+    for name, value in (cookies or {}).items():
+        name = str(name).strip()
+        value = str(value).strip()
+        if name and value:
+            cookie_map[name] = value
     if (csrf_token or "").strip():
-        cookies["csrftoken"] = csrf_token.strip()
+        cookie_map["csrftoken"] = csrf_token.strip()
+    now = datetime.now(timezone.utc).isoformat()
     state = {
         "auth_token": token,
-        "csrf_token": (csrf_token or "").strip(),
-        "cookies": cookies,
+        "csrf_token": (csrf_token or "").strip() or cookie_map.get("csrftoken", ""),
+        "cookies": cookie_map,
         "username": (username or "").strip(),
         "device_uuid": device_uuid(),
         "base_url": base_url(),
