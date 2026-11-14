@@ -44,8 +44,8 @@ Plugins install **per profile**: the agent tools and the chip's backend exist on
 Install **Pandora** from **Capabilities → Plugins** in Hermes Desktop. The app installs the plugin into the profile it is running and adds the status-bar chip immediately.
 
 ```bash
-hermes -p <profile> pandora setup   # optional: pre-fetch the SHA-256-verified mpv build (shared across profiles)
-hermes -p <profile> pandora login   # sign in to Pandora with your email + password
+hermes -p <profile> pandora setup     # optional: pre-fetch the SHA-256-verified mpv build (shared across profiles)
+hermes -p <profile> pandora connect   # sign in using your browser — no password typed or stored
 ```
 
 ### 2. CLI only
@@ -54,7 +54,7 @@ hermes -p <profile> pandora login   # sign in to Pandora with your email + passw
 hermes -p <profile> plugins install 36North/Pandora-for-Hermes#pandora --yes-deps --enable
 hermes -p <profile> gateway restart   # if the installer says the gateway needs it
 hermes -p <profile> pandora setup
-hermes -p <profile> pandora login
+hermes -p <profile> pandora connect   # or `pandora login` on a headless box with no browser
 hermes -p <profile> tools enable pandora
 ```
 
@@ -70,7 +70,7 @@ tools then work from the terminal and with the agent, no desktop app required
 hermes -p <profile> plugins install 36North/Pandora-for-Hermes#pandora --yes-deps --enable
 hermes -p <profile> gateway restart   # if the installer says the gateway needs it
 hermes -p <profile> pandora setup
-hermes -p <profile> pandora login
+hermes -p <profile> pandora connect   # or `pandora login` on a headless box with no browser
 hermes -p <profile> tools enable pandora
 ```
 
@@ -119,7 +119,8 @@ if you use either, follow up with the script to finish. Details:
 | Command | What it does |
 |---|---|
 | `hermes pandora status` | Login state, account, device id, player state, output |
-| `hermes pandora login` | Email + password sign-in (`--email`, `--no-browser`, `--signup`) |
+| `hermes pandora connect` | **Recommended sign-in.** Opens Chrome, lets pandora.com sign in by itself, stores the session — nothing credential-shaped is stored (`--wait`, `--email`, `--chrome`, `--keep-open`) |
+| `hermes pandora login` | Email + password sign-in — fallback for headless machines (`--email`, `--no-browser`, `--signup`) |
 | `hermes pandora logout` | Remove the session (`--keep-credentials` keeps email/password) |
 | `hermes pandora setup` | Download/verify the portable mpv (`--force`, `--url`) |
 | `hermes pandora capture` | PerimeterX fallback: listen for a session from your signed-in browser (`--port`, `--wait`, `--no-browser`) |
@@ -372,7 +373,7 @@ is rebuilt (core behavior, the same for every plugin).
 
 | Variable | Purpose |
 |---|---|
-| `PANDORA_EMAIL` / `PANDORA_PASSWORD` | Saved by `pandora login` into the **active profile's** secret scope (`.env`, or your external secret source). Put them in the managed env layer instead and every profile shares one login |
+| `PANDORA_EMAIL` / `PANDORA_PASSWORD` | Only needed for the `pandora login` fallback; `pandora connect` stores no credentials at all. If you use login, the values land in the **active profile's** secret scope (`.env`, or your external secret source). Put them in the managed env layer instead and every profile shares one login |
 | `PANDORA_API_BASE_URL` | Override the Pandora web API base (default `https://www.pandora.com`) |
 | `PANDORA_MPV_PATH` | Use this mpv; wins over the downloaded build |
 | `PANDORA_MPV_URL` | Portable mpv zip for `pandora setup` / first play (default: the official `mpv-player/mpv` v0.42.0 Windows build, SHA-256 pinned in code) |
@@ -435,9 +436,12 @@ backend runs in the gateway, which v0.23+ isolates from plugin code. The plugin
 self-loads its package for this case; if you still see it, restart the gateway.
 
 **Login is blocked (PerimeterX / 403)** — Pandora occasionally refuses scripted
-logins. Run `hermes pandora capture`, open pandora.com signed in, and paste the
-printed snippet into the browser console; the session is handed to the plugin.
-`hermes pandora import-session --token <token>` does the same by hand.
+logins. Use `hermes pandora connect`: it opens a Chrome window on a copy of your
+own profile, lets pandora.com sign itself in from your existing browser session
+and stores the result — no password, no snippet. If the browser can't be driven
+(headless server), run `hermes pandora capture` and paste the printed snippet
+into the console of your signed-in pandora.com tab, or store the token by hand
+with `hermes pandora import-session --token <token>`.
 
 **"Session expired" / frequent re-sign-in** — the snippet also stores the
 `lithiumSSO:pandora.prod` cookie, the same long-lived SSO session cookie the
@@ -445,8 +449,8 @@ official web app keeps (about a year, refreshed by use). While it is stored,
 the plugin renews its session passwordlessly, exactly like the web app — no
 password, no re-capture — and `hermes pandora status` shows
 `Renew: passwordless (SSO cookie)`. If that cookie lapses (long absence or a
-sign-out on pandora.com), renewals fall back to the stored password, or to one
-~2-minute re-capture for token-only setups.
+sign-out on pandora.com), renewals fall back to the stored password, or — for
+token-only setups — one `hermes pandora connect` makes it passwordless again.
 
 **"mpv is required for local playback"** — run `hermes pandora setup`, or set
 `PANDORA_MPV_PATH`. A failed download prints the URL and expected hash; override

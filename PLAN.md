@@ -698,3 +698,73 @@ The 48 h frozen-token probes still measure the RAW token lifetime
   Keep-alive pings and the keychain fallback (§10) remain demoted.
 - Wrapped up 2026-11-14: +26h probe cancelled before it fired (guaranteed
   401 — no new information); `token_lifetest/` deleted.
+
+---
+
+## 12. `hermes pandora connect` — automatic browser capture (IMPLEMENTED 2026-11-14)
+
+Goal (user): a new user who already has a Pandora account should get a working,
+password-free session from the normal install path with one obvious command —
+no console snippets, no credential prompts. `pandora connect` replaces
+`pandora login` in the setup flow (login stays as the headless fallback).
+
+### What the browser experiments established (2026-11-14, windowed real Chrome)
+
+- **Headless is rejected.** Hermes' managed local browser runs HeadlessChrome
+  with `navigator.webdriver = true`; pandora.com renders the sign-in page and
+  PerimeterX 403s `/api/v1/auth/login` from it. Every automated path must use a
+  real *windowed* Chrome (CDP flags on the command line), never headless.
+- **The SSO cookie signs the tab in by itself.** With the profile copied from
+  the user's real Chrome, pandora.com's SPA bootstraps from
+  `lithiumSSO:pandora.prod` alone — no password, no `at`/`_pxhd` cookies
+  (those only appear after a password login), no token in localStorage, and
+  the IDB entry `reduxPersist:login` is CryptoJS-encrypted (unusable).
+- **The token comes from the SPA's own `anonymousLogin` call.** The page calls
+  `GET /api/v1/auth/anonymousLogin` with cookies; the server resolves the SSO
+  cookie and answers 200 with `authToken` (58 chars) + the listener profile.
+  This is the web app's own bootstrap; it is not PerimeterX-challenged.
+  Harvesting that response is superior to calling `auth/login` (PX 403s that
+  even from a real windowed browser).
+- **Auto sign-in is occasionally flaky**: 2 of 3 windowed runs rendered the
+  home route on first load, 1 rendered `/account/sign-in` with the SSO cookie
+  already present. One extra `Page.navigate` recovers it — hence
+  `NAV_RETRIES = 2` in `wait_decision()`.
+- **Chrome ≥136 blocks CDP attach to the running default profile** — so the
+  flow snapshots the profile (`hermes_cli.browser_connect.snapshot_real_profile`)
+  and launches a separate windowed instance on the copy. Side benefit: the
+  user's real profile is never touched. A running Chrome does *not* block the
+  snapshot of the user's profile (it does block Hermes' own browser-profile
+  copy if a managed instance is alive).
+- **Private Network Access**: an in-page fetch from HTTPS pandora.com to
+  `http://127.0.0.1:18642` is blocked by Chrome ≥136 unless the loopback
+  reply carries `Access-Control-Allow-Private-Network: true` on the preflight.
+  Fixed in `_CaptureHandler._cors()`; the connect flow itself avoids the issue
+  entirely by relaying the payload over CDP instead of an in-page POST.
+
+### Delivery shape (`pandora/pandora_browser_connect.py`)
+
+`connect()` = find Chrome → snapshot profile → launch windowed Chrome with a
+free CDP port → instrument the page (`addScriptToEvaluateOnNewDocument`
+wrapping fetch/XHR and lifting `authToken` from any 200 API response) →
+navigate pandora.com → poll the pure `wait_decision()` state machine
+(done / retry_nav / prompt_signin / wait / timeout) → harvest the payload
+(token, CSRF, `document.cookie` jar merged with CDP `Storage.getCookies` so
+HttpOnly cookies are included; percent-encoded CDP names are normalized) →
+`pandora_auth.import_session()` → always tear the browser down in `finally`.
+
+- A profile with no saved Pandora session gets a one-time sign-in: the window
+  stays open, the user signs in there, the SPA's login response carries the
+  token and the flow completes unattended.
+- No listener is used by `connect`; nothing but the session token is stored.
+  `hermes pandora status` then shows `Renew: passwordless (SSO cookie)` and
+  `Creds: none`.
+
+### Verification
+
+- Tests: 119 → **135** (`tests/test_connect.py`: decision matrix, retry,
+  prompt, timeout, locked profile, missing Chrome, keep-open, CLI surface,
+  PNA preflight header). Later +1 cookie-name normalization test → 136.
+- Live: `hermes -p tinker pandora connect` ran end-to-end on 2026-11-14
+  (user's real Chrome profile): captured `page-/api/v1/auth/anonymousLogin`,
+  stored `auth_type = browser`, SSO cookie present, **no password anywhere**,
+  tier verified as Plus (`search=PC, PE, SF, ST`).

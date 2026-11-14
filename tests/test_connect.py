@@ -1,0 +1,341 @@
+"""Tests for the automated browser connect flow (``hermes pandora connect``).
+
+Everything is hermetic: the CDP session, browser launch, profile snapshot and
+store call are faked; the clock is simulated so the wait loop is instant.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import http.client
+
+import pytest
+
+from pandora import pandora_browser_connect as bc
+from pandora import pandora_cli
+
+
+# ── fakes ───────────────────────────────────────────────────────────────────
+
+class FakeTime:
+    """Deterministic clock: every time() call advances 2 s; sleep is free."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def time(self) -> float:
+        self.now += 2.0
+        return self.now
+
+    def sleep(self, _seconds: float) -> None:  # pragma: no cover - trivial
+        pass
+
+
+class FakeProc:
+    pid = 4242
+
+
+class FakeCDP:
+    """Stands in for CDPSession; replays probe states and harvest payloads."""
+
+    def __init__(self, ws_url: str, states, summary, payload, jar=None) -> None:
+        self.ws_url = ws_url
+        self.states = list(states)
+        self.last_state = self.states[-1] if self.states else {}
+        self.summary = summary
+        self.payload = payload
+        self.jar = jar or {}
+        self.navigations = 0
+        self.instrumented = False
+        self.closed = False
+
+    def instrument(self) -> None:
+        self.instrumented = True
+
+    def navigate(self, url: str) -> None:
+        self.navigations += 1
+
+    def evaluate(self, expression: str, *, await_promise: bool = False,
+                 timeout: float = 45.0):
+        if expression is bc.PROBE_JS:
+            state = self.states.pop(0) if self.states else self.last_state
+            return json.dumps(state)
+        if expression is bc.HARVEST_JS:
+            return json.dumps(self.summary)
+        if "window.__pd_payload" in expression:
+            return json.dumps(self.payload)
+        return ""
+
+    def cookies(self):
+        return dict(self.jar)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+TOKEN = "T" * 58
+SSO = "lithiumSSO:pandora.prod"
+
+
+def _wire(monkeypatch, *, states, summary, payload, jar=None, launch_recorder=None):
+    """Patch every side-effecting seam in bc.connect."""
+    fakes: dict[str, object] = {}
+    monkeypatch.setattr(bc, "time", FakeTime())
+    monkeypatch.setattr(bc, "POLL_INTERVAL", 0)
+    monkeypatch.setattr(bc, "find_chrome", lambda explicit="": "C:/fake/chrome.exe")
+    monkeypatch.setattr(bc, "snapshot_profile", lambda: "C:/fake/profile-copy")
+    monkeypatch.setattr(bc, "_free_port", lambda: 9444)
+    monkeypatch.setattr(bc, "wait_for_cdp", lambda port, timeout=90.0: None)
+    monkeypatch.setattr(bc, "page_ws_url", lambda port, timeout=30.0: "ws://fake")
+
+    def _launch(dst, exe, port):
+        fakes["launch"] = (dst, exe, port)
+        if launch_recorder is not None:
+            launch_recorder.append((dst, exe, port))
+        return FakeProc()
+
+    monkeypatch.setattr(bc, "launch_browser", _launch)
+    killed: list = []
+    monkeypatch.setattr(bc, "kill_browser", lambda proc: killed.append(proc))
+    fakes["killed"] = killed
+
+    made: list[FakeCDP] = []
+
+    def _factory(ws):
+        cdp = FakeCDP(ws, states, summary, payload, jar)
+        made.append(cdp)
+        fakes["cdp"] = cdp
+        return cdp
+
+    fakes["made"] = made
+    return fakes, _factory
+
+
+# ── wait_decision matrix ────────────────────────────────────────────────────
+
+def test_wait_decision_token_means_done():
+    assert bc.wait_decision({"token": 58}, elapsed=1, retries=0,
+                            prompted=False, wait=180) == "done"
+
+
+def test_wait_decision_timeout():
+    assert bc.wait_decision({"token": 0}, elapsed=180, retries=0,
+                            prompted=False, wait=180) == "timeout"
+
+
+def test_wait_decision_retries_signin_page_with_sso():
+    state = {"token": 0, "onSignIn": True, "sso": True}
+    assert bc.wait_decision(state, elapsed=5, retries=0,
+                            prompted=False, wait=180) == "retry_nav"
+    assert bc.wait_decision(state, elapsed=5, retries=bc.NAV_RETRIES,
+                            prompted=False, wait=180) == "wait"
+
+
+def test_wait_decision_prompts_manual_signin_without_sso():
+    state = {"token": 0, "onSignIn": True, "sso": False}
+    assert bc.wait_decision(state, elapsed=bc.PROMPT_AFTER - 1, retries=0,
+                            prompted=False, wait=180) == "wait"
+    assert bc.wait_decision(state, elapsed=bc.PROMPT_AFTER, retries=0,
+                            prompted=False, wait=180) == "prompt_signin"
+    assert bc.wait_decision(state, elapsed=bc.PROMPT_AFTER, retries=0,
+                            prompted=True, wait=180) == "wait"
+
+
+def test_wait_decision_home_without_token_keeps_waiting():
+    assert bc.wait_decision({"token": 0, "onSignIn": False, "sso": True},
+                            elapsed=10, retries=1,
+                            prompted=False, wait=180) == "wait"
+
+
+# ── connect() flow ──────────────────────────────────────────────────────────
+
+def test_connect_happy_path(monkeypatch):
+    payload = {"auth_token": TOKEN, "csrf_token": "csrf123",
+               "cookies": {SSO: "sso-value", "csrftoken": "csrf123"}}
+    fakes, factory = _wire(
+        monkeypatch,
+        states=[{"token": 58, "onSignIn": False, "sso": True,
+                 "source": "page-/api/v1/auth/anonymousLogin"}],
+        summary={"ok": True, "source": "page-/api/v1/auth/anonymousLogin",
+                 "tokenLen": 58, "sso": True, "jarSize": 2},
+        payload=payload,
+        jar={"at": "httponly-token", "lithiumSSO%3Apandora.prod": "sso-value"},
+    )
+    stored: list = []
+
+    def _store(token, csrf, username, cookies=None):
+        stored.append({"token": token, "csrf": csrf, "username": username,
+                       "cookies": dict(cookies or {})})
+
+    result = bc.connect(wait=60, email="me@example.com", store=_store,
+                        _cdp_factory=factory)
+
+    assert result.ok and result.reason == ""
+    assert result.source == "page-/api/v1/auth/anonymousLogin"
+    assert result.token_len == 58
+    assert result.sso is True
+    # jar merged document.cookie + CDP Storage cookies (HttpOnly included);
+    # the percent-encoded CDP spelling folds onto the decoded SSO name
+    assert result.jar_size == 3
+    assert stored == [{"token": TOKEN, "csrf": "csrf123",
+                       "username": "me@example.com",
+                       "cookies": {SSO: "sso-value", "csrftoken": "csrf123",
+                                   "at": "httponly-token"}}]
+    cdp = fakes["cdp"]
+    assert cdp.instrumented and cdp.navigations == 1 and cdp.closed
+    assert fakes["killed"] and fakes["killed"][0].pid == 4242
+
+
+def test_connect_retries_when_page_lands_on_signin(monkeypatch):
+    payload = {"auth_token": TOKEN, "csrf_token": "", "cookies": {SSO: "v"}}
+    states = [
+        {"token": 0, "onSignIn": True, "sso": True},   # SSO present, sign-in route
+        {"token": 0, "onSignIn": True, "sso": True},   # retry #1
+        {"token": 0, "onSignIn": True, "sso": True},   # retry #2
+        {"token": 58, "onSignIn": False, "sso": True, "source": "page-x"},  # recovered
+    ]
+    fakes, factory = _wire(monkeypatch, states=states,
+                           summary={"ok": True, "source": "page-x", "tokenLen": 58,
+                                    "sso": True, "jarSize": 1},
+                           payload=payload)
+    result = bc.connect(wait=60, store=lambda *a, **k: None, _cdp_factory=factory)
+    assert result.ok
+    # initial navigation + two retries
+    assert fakes["cdp"].navigations == 3
+
+
+def test_connect_prompts_for_signin_without_sso_cookie(monkeypatch):
+    payload = {"auth_token": TOKEN, "csrf_token": "", "cookies": {SSO: "v"}}
+    states = [
+        # no saved session for long enough that the prompt fires (>= PROMPT_AFTER)
+        *[{"token": 0, "onSignIn": True, "sso": False}] * 8,
+        {"token": 58, "onSignIn": False, "sso": True, "source": "page-login"},
+    ]
+    lines: list[str] = []
+    _, factory = _wire(monkeypatch, states=states,
+                       summary={"ok": True, "source": "page-login", "tokenLen": 58,
+                                "sso": True, "jarSize": 1},
+                       payload=payload)
+    result = bc.connect(wait=60, store=lambda *a, **k: None,
+                        _cdp_factory=factory, log=lines.append)
+    assert result.ok
+    assert any("Sign in in the window" in line for line in lines)
+
+
+def test_connect_timeout_still_cleans_up(monkeypatch):
+    states = [{"token": 0, "onSignIn": False, "sso": True}]
+    fakes, factory = _wire(monkeypatch, states=states,
+                           summary={"ok": False, "source": ""},
+                           payload={})
+    result = bc.connect(wait=20, store=lambda *a, **k: None, _cdp_factory=factory)
+    assert not result.ok and result.reason == "no_token"
+    assert fakes["cdp"].closed
+    assert fakes["killed"]
+
+
+def test_connect_signin_incomplete_reason(monkeypatch):
+    states = [{"token": 0, "onSignIn": True, "sso": False}]
+    fakes, factory = _wire(monkeypatch, states=states,
+                           summary={"ok": False, "source": ""},
+                           payload={})
+    result = bc.connect(wait=20, store=lambda *a, **k: None, _cdp_factory=factory)
+    assert not result.ok and result.reason == "signin_incomplete"
+    assert fakes["killed"]
+
+
+def test_connect_locked_profile_never_launches(monkeypatch):
+    def _snap():
+        raise bc.ConnectError("Chrome has this profile locked — close every "
+                              "Chrome window and run `hermes pandora connect` again.")
+    monkeypatch.setattr(bc, "find_chrome", lambda explicit="": "C:/fake/chrome.exe")
+    monkeypatch.setattr(bc, "snapshot_profile", _snap)
+    monkeypatch.setattr(bc, "launch_browser",
+                        lambda *a, **k: pytest.fail("launch must not be attempted"))
+    with pytest.raises(bc.ConnectError) as exc:
+        bc.connect(wait=5)
+    assert "close every chrome window" in str(exc.value).lower()
+
+
+def test_connect_missing_chrome(monkeypatch):
+    def _find(explicit=""):
+        raise bc.ConnectError("no Chrome/Chromium found — install Chrome, or pass --chrome PATH")
+    monkeypatch.setattr(bc, "find_chrome", _find)
+    with pytest.raises(bc.ConnectError):
+        bc.connect(wait=5)
+
+
+def test_connect_keep_open_skips_teardown(monkeypatch):
+    payload = {"auth_token": TOKEN, "csrf_token": "", "cookies": {SSO: "v"}}
+    fakes, factory = _wire(monkeypatch,
+                           states=[{"token": 58, "onSignIn": False, "sso": True}],
+                           summary={"ok": True, "source": "s", "tokenLen": 58,
+                                    "sso": True, "jarSize": 1},
+                           payload=payload)
+    result = bc.connect(wait=60, store=lambda *a, **k: None, keep_open=True,
+                        _cdp_factory=factory)
+    assert result.ok
+    assert not fakes["cdp"].closed
+    assert fakes["killed"] == []
+
+
+def test_normalize_cookie_name():
+    assert bc.normalize_cookie_name("lithiumSSO%3Apandora.prod") == "lithiumSSO:pandora.prod"
+    assert bc.normalize_cookie_name("csrftoken") == "csrftoken"
+    assert bc.normalize_cookie_name("a%20b") == "a b"
+
+
+# ── CLI surface ─────────────────────────────────────────────────────────────
+
+def test_connect_registered_in_cli():
+    import argparse
+    parser = argparse.ArgumentParser()
+    pandora_cli.setup_parser(parser)
+    args = parser.parse_args(["connect", "--wait", "5", "--email", "a@b.c"])
+    assert args.pandora_command == "connect"
+    assert args.wait == 5 and args.email == "a@b.c"
+    assert args.keep_open is False
+
+
+def test_connect_is_the_first_subcommand():
+    import argparse
+    parser = argparse.ArgumentParser()
+    pandora_cli.setup_parser(parser)
+    subs = [a for a in parser._actions if isinstance(a, argparse._SubParsersAction)]
+    assert subs, "subparsers missing"
+    assert list(subs[0].choices)[0] == "connect"
+
+
+# ── capture listener: Private Network Access header ────────────────────────
+
+def test_capture_listener_answers_pna_preflight():
+    import queue
+    import socketserver
+
+    from pandora.pandora_cli import _CaptureHandler
+
+    inbox: "queue.Queue[dict]" = queue.Queue()
+    handler = type("TmpHandler", (_CaptureHandler,), {"inbox": inbox})
+    server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), handler)
+    server.daemon_threads = True
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("OPTIONS", "/capture", headers={
+            "Origin": "https://www.pandora.com",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Private-Network": "true",
+        })
+        resp = conn.getresponse()
+        headers = {k.lower(): v for k, v in resp.getheaders()}
+        body = resp.read()
+        conn.close()
+        assert resp.status == 204
+        assert headers.get("access-control-allow-private-network") == "true"
+        assert headers.get("access-control-allow-origin") == "*"
+        assert body == b""
+    finally:
+        server.shutdown()
+        server.server_close()

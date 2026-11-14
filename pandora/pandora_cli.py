@@ -1,6 +1,11 @@
-"""``hermes pandora login|capture|import-session|status|logout``.
+"""``hermes pandora connect|login|capture|import-session|status|logout``.
 
-Login is email + password against pandora.com's web login endpoint. Below the
+``connect`` is the recommended sign-in: it opens a windowed Chrome on a copy
+of the user's real profile, lets pandora.com sign itself in from the saved
+``lithiumSSO:pandora.prod`` cookie, reads the session out of the page over
+CDP and stores it — no password typed, stored or sent.
+
+Login is email + password against pandora.com's web login endpoint (fallback). Below the
 email/password prompts the CLI shows a "No account? Sign up" line with a
 clickable hyperlink (OSC 8, plus the bare URL as a fallback). The browser is
 only opened when the caller asks for it (``--signup``), never on a plain login.
@@ -106,6 +111,10 @@ class _CaptureHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        # Chrome >=136 sends a Private Network Access preflight for
+        # public-page -> loopback fetches (the console snippet) and blocks the
+        # POST unless this header is present.
+        self.send_header("Access-Control-Allow-Private-Network", "true")
 
     def do_OPTIONS(self) -> None:
         self.send_response(204)
@@ -151,7 +160,19 @@ def _run_capture_listener(port: int, inbox: "queue.Queue[dict[str, Any]]") -> No
 def setup_parser(parser) -> None:  # noqa: ANN001 - argparse subparser
     sub = parser.add_subparsers(dest="pandora_command")
 
-    login = sub.add_parser("login", help="Sign in to Pandora (email + password)")
+    connect = sub.add_parser(
+        "connect",
+        help="Sign in automatically from your browser — nothing stored (recommended)")
+    connect.add_argument("--wait", type=int, default=180,
+                         help="Seconds to wait for the browser to sign in (default 180)")
+    connect.add_argument("--email", default="",
+                         help="Account email for display (optional)")
+    connect.add_argument("--chrome", default="",
+                         help="Path to Chrome/Chromium (auto-detected)")
+    connect.add_argument("--keep-open", action="store_true",
+                         help="Leave the browser window open after capture")
+
+    login = sub.add_parser("login", help="Sign in with email + password (fallback)")
     login.add_argument("--email", default="", help="Pandora account email (prompted if omitted)")
     login.add_argument("--password", default="", help=argparse_suppress(), metavar="PASSWORD")
     login.add_argument("--no-browser", action="store_true",
@@ -264,6 +285,53 @@ def cmd_login(args) -> int:
     _verify_session()
 
     print(f"  Session stored in auth.json under providers.{pandora_auth.PROVIDER}")
+    print("  Enable the toolset once: hermes tools enable pandora")
+    return 0
+
+
+def cmd_connect(args) -> int:
+    """Automatic capture: a windowed Chrome on the user's own profile signs in
+    to pandora.com by itself and the session is read out over CDP."""
+    from . import pandora_browser_connect as bc
+
+    wait = int(getattr(args, "wait", 180) or 180)
+    email = (getattr(args, "email", "") or pandora_auth._secret("PANDORA_EMAIL") or "").strip()
+
+    print("Pandora connect")
+    print("---------------")
+    print("A Chrome window will open, sign in to pandora.com by itself and close.")
+    print("No password is needed and nothing credential-shaped is stored.")
+    print("Close every Chrome window first (connect needs a moment of exclusive")
+    print("access to your Chrome profile).\n")
+
+    try:
+        result = bc.connect(wait=wait, email=email,
+                            chrome_path=getattr(args, "chrome", "") or "",
+                            keep_open=bool(getattr(args, "keep_open", False)))
+    except bc.ConnectError as exc:
+        print(f"\nconnect failed: {exc}")
+        print("\nAlternatives: `hermes pandora login` (email + password), or")
+        print("`hermes pandora capture` (console snippet) if your browser can't be driven.")
+        return 1
+
+    if not result.ok:
+        if result.reason == "signin_incomplete":
+            print("\nNo Pandora session was captured — the sign-in in the browser")
+            print("window did not complete. Run `hermes pandora connect` again and")
+            print("finish signing in there.")
+        else:
+            print("\nNo Pandora session was found in that browser profile.")
+            print("Sign in to pandora.com in your browser once, then run connect")
+            print("again — or use `hermes pandora login`.")
+        return 1
+
+    print(f"\nSession captured from pandora.com ({result.source or 'browser'}).")
+    if result.sso:
+        print("  SSO cookie captured — renewals are now passwordless "
+              "(valid ~1 year, refreshed by use).")
+    else:
+        print("  Note: no SSO cookie in the jar — re-run connect when the token expires.")
+    _verify_session()
     print("  Enable the toolset once: hermes tools enable pandora")
     return 0
 
@@ -455,6 +523,7 @@ def cmd_setup(args) -> int:
 
 
 _COMMANDS = {
+    "connect": cmd_connect,
     "login": cmd_login,
     "capture": cmd_capture,
     "import-session": cmd_import_session,
@@ -468,6 +537,6 @@ def handle(args) -> int:
     command = getattr(args, "pandora_command", None)
     func = _COMMANDS.get(command)
     if func is None:
-        print("Usage: hermes pandora {login|capture|import-session|status|logout|setup}")
+        print("Usage: hermes pandora {connect|login|capture|import-session|status|logout|setup}")
         return 1
     return func(args) or 0

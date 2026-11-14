@@ -31,7 +31,7 @@ Source ids: stations are `ST:…` (own) or `SF:…` (public factory); tracks `TR
    b. **Otherwise create one:** `pandora_search query="<artist>" types=["ART"]` → take the `AR:<id>` seed → `pandora_stations action=create seed_ids=["AR:<id>"] name="<Artist> Radio"` → `pandora_stations action=play source_id="<new ST id>"`.
    c. **Tell the user what happened:** "Your plan (Free/Plus) doesn't allow on-demand songs, so I started <Artist> Radio instead." Never silently substitute.
 3. **Never auto-skip in a loop.** Station queues deliberately mix in similar artists — the first item after starting an artist station may not be by that artist. If the current track isn't what the user asked for: leave the station playing and **ask** whether they'd like you to skip forward. Free/Plus skip quota is limited and user-controlled by design.
-4. **Not signed in:** the tools return a shaped sign-in error. Direct the user to run `hermes pandora login` in the in-app terminal (email + password prompt; a sign-up link is printed). Never ask for or accept a password in chat.
+4. **Not signed in:** the tools return a shaped sign-in error. Direct the user to run `hermes pandora connect` in the in-app terminal (recommended: it signs in through the user's own browser and stores nothing credential-shaped; the browser must be closed first). If the machine has no usable browser, `hermes pandora login` is the email + password fallback (a sign-up link is printed). Never ask for or accept a password in chat.
 5. **Output routing:** default is local mpv on this machine. If the user names a speaker ("on the kitchen display"), use `pandora_devices action=set device="<name>"` first; device matching is case/whitespace-insensitive.
 
 ## Quick flows

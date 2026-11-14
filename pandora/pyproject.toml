@@ -1,6 +1,6 @@
 [project]
 name = "hermes-pandora"
-version = "0.3.0"
+version = "0.4.0"
 description = "Pandora music control for Hermes Agent: playback, search, stations, feedback, collections and Cast output."
 authors = [{ name = "Daniel Bow" }]
 license = { text = "MIT" }
@@ -9,4 +9,4 @@ license = { text = "MIT" }
 requires-python = ">=3.12"
 # Casting uses pychromecast 14.x; install it into the plugin environment so a
 # clean install has casting without relying on the Hermes repo venv.
-dependencies = ["pychromecast>=14,<15"]
+dependencies = ["pychromecast>=14,<15", "websockets>=13"]
