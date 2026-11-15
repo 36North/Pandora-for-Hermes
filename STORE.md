@@ -108,9 +108,12 @@ capabilities:
   no separate user install); when the keychain is unreachable, or when the
   user passes `--save-to env`, the values are written as
   `PANDORA_EMAIL`/`PANDORA_PASSWORD` into the ACTIVE profile's `.env` (or
-  the user's external secret source). All reads go through
-  `agent.secret_scope.get_secret` (the keychain entry is registered as a
-  plugin secret source). The session token plus the cookie jar live in the
+  the user's external secret source). Reads go through
+  `agent.secret_scope.get_secret`, and the keychain entry is ALSO a
+  registered plugin secret source (applied when the profile declares a
+  `secrets:` block) plus a direct fallback read in the plugin — so a
+  zero-config profile still resolves the keychain password. The session
+  token plus the cookie jar live in the
   active profile's `auth.json` (`providers.pandora`, same convention as the
   official Spotify plugin). For all-profiles use, the two values can be
   placed in the managed env layer (`$HERMES_MANAGED_DIR/.env`) instead. The

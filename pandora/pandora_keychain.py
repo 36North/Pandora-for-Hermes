@@ -13,10 +13,13 @@ env layer did. When the keychain is unreachable (no ``keyring`` extra,
 headless box, plaintext keyring backend) the caller falls back to the
 profile ``.env`` file — see :func:`pandora_auth.save_credentials`.
 
-Reads do NOT happen here: the registered secret source
+Reads happen in two ways: the registered secret source
 (:mod:`pandora.pandora_keychain_source`) feeds the per-profile secret scope,
-so every credential-resolution path (relogin, status) sees the keychain
-password through Hermes's single resolution path (PLAN.md §10).
+and ``pandora_auth`` reads the entry directly as a fallback — Hermes only
+applies plugin-registered sources for profiles whose config declares a
+``secrets:`` block, and this plugin must work with zero user config. With
+no entry stored, both paths yield nothing and the ``.env`` / capture-only
+flows are unaffected.
 
 Coordinates and backend guards are inherited from Hermes core
 (``agent.vault_keychain``): the same OS backend whitelist that protects the

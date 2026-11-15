@@ -1022,3 +1022,35 @@ State after this change:
 - Credential Manager hygiene: a leaked test entry (`Hermes pandora` /
   `me@example.com` — the test email from test_auth.py, written during
   pre-fixture test runs) was deleted from the store.
+
+### §13 addendum (2026-11-15, after the live keychain login): the `secrets:` gate + the direct-read fallback
+
+Hermes only APPLIES plugin-registered secret sources for a profile whose
+config.yaml declares a `secrets:` section — `env_loader._apply_external_secret_sources`
+(line-level: `if not cfg: ... return`) and the routed hydrate path both bail
+on an empty block. So on a zero-config profile the registered
+PandoraKeychainSource was inert: `status` reported `Creds: none` while the
+password was verifiably in Credential Manager (probe: build_profile_secret_scope
+lacked PANDORA_PASSWORD; with `secrets:` monkeypatched in, the same source
+applied and the scope carried it — "OS keychain (Hermes pandora entry):
+applied 1 secret").
+
+Fix (v0.5.0, still unpushed): `pandora_auth._secret()` falls back to a
+direct `pandora_keychain.fetch_password(email)` read for PANDORA_PASSWORD
+after the scope misses — the scope still wins, so `.env` / external /
+managed env behave exactly as before; the email still resolves from the
+scope or the state's username. `credential_source()` labels the direct path
+`keychain`, and the scope path now matches the source *label* (" (from OS
+keychain (Hermes pandora entry))"), which the old `pandora_keychain`
+substring check missed. A store plugin must work with zero user config, so
+the fallback is the supported path, not a workaround. Tests 131 green
+(+2: fallback, scope-precedence).
+
+Live proof on tinker (installed copy, gateway-shaped scope):
+`Creds: keychain` in both default and clean shells; a forced re-login minted
+a NEW token (20:02:12Z vs 18:54:18Z) from the Credential Manager password and
+the live API call succeeded — keychain → password → token → API.
+Note for future debugging: this shell's PYTHONPATH (a hermes installs venv)
+breaks keyring auto-detection, but it is shell-local (not in HKCU/HKLM
+Environment), so the desktop gateway is unaffected; `pandora_keychain`
+falls through to the explicit WinVault probe where auto-detection fails.

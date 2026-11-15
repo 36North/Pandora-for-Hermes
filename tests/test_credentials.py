@@ -86,4 +86,8 @@ def test_credential_source_env(monkeypatch):
 
 def test_credential_source_none(monkeypatch):
     monkeypatch.delenv("PANDORA_PASSWORD", raising=False)
+    monkeypatch.delenv("PANDORA_EMAIL", raising=False)
+    monkeypatch.setattr(pandora_auth, "load_state", lambda: {})
+    # Never consult a real keychain entry on the dev machine.
+    monkeypatch.setattr(pandora_auth, "_keychain_password", lambda email: "")
     assert pandora_auth.credential_source() == "none"

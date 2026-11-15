@@ -395,13 +395,14 @@ is rebuilt (core behavior, the same for every plugin).
 | `<launch home>/plugins/pandora/` | the installed plugin (and `dashboard/` backend) |
 | `<launch home>/plugins/pandora/scripts/full-wipe-pandora-plugin.ps1` | full-uninstall script — shipped in the package; `plugins remove` deletes it, so re-download from the repository if already uninstalled (see Uninstall) |
 
-Credentials resolve per profile through Hermes's secret scope (the OS
-keychain entry the plugin registers, `.env`, any external secret source,
-and the managed env layer). A profile without a saved session re-logs in
-automatically on first use when the credentials are resolvable — so with
-the managed env set once (or one keychain login for the OS user), there is
-no per-profile login and no shared session file. Each profile gets its own
-Pandora "device" id.
+Credentials resolve per profile through Hermes's secret scope (`.env`, any
+external secret source, and the managed env layer), with the OS keychain
+entry as the password's built-in source — read directly by the plugin when
+the scope has nothing, so a keychain login works with zero profile config.
+A profile without a saved session re-logs in automatically on first use
+when the credentials are resolvable — so with the managed env set once (or
+one keychain login for the OS user), there is no per-profile login and no
+shared session file. Each profile gets its own Pandora "device" id.
 
 ---
 

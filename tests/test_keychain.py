@@ -189,11 +189,37 @@ def test_source_enabled_without_any_config_section():
 
 
 def test_credential_source_reports_keychain(monkeypatch):
-    monkeypatch.setattr(pandora_auth, "_secret", lambda name, default="": "pw")
     import agent.secret_scope as scope
 
-    monkeypatch.setattr(scope, "secret_source_label", lambda name: " (from pandora_keychain)")
+    monkeypatch.setattr(scope, "get_secret", lambda name: "pw")
+    monkeypatch.setattr(scope, "secret_source_label", lambda name: " (from OS keychain (Hermes pandora entry))")
     assert pandora_auth.credential_source() == "keychain"
+
+
+def test_secret_password_falls_back_to_the_keychain(fake_keyring, monkeypatch):
+    """Scope miss (no `secrets:` block -> source never applied) -> direct read.
+
+    Hermes only applies plugin-registered secret sources for profiles that
+    declare a `secrets:` section; without the fallback the keychain password
+    would be invisible on a zero-config profile.
+    """
+    import agent.secret_scope as scope
+
+    pandora_keychain.store_password("me@example.com", "kp")
+    monkeypatch.setattr(scope, "get_secret", lambda name: None)
+    monkeypatch.setattr(pandora_auth, "load_state", lambda: {"username": "me@example.com"})
+    assert pandora_auth._secret("PANDORA_PASSWORD") == "kp"
+    assert pandora_auth.credential_source() == "keychain"
+
+
+def test_scope_password_beats_the_keychain(fake_keyring, monkeypatch):
+    import agent.secret_scope as scope
+
+    pandora_keychain.store_password("me@example.com", "kp")
+    monkeypatch.setattr(scope, "get_secret", lambda name: "env-pw" if name == "PANDORA_PASSWORD" else None)
+    monkeypatch.setattr(pandora_auth, "load_state", lambda: {"username": "me@example.com"})
+    assert pandora_auth._secret("PANDORA_PASSWORD") == "env-pw"
+    assert pandora_auth.credential_source() == "env"
 
 
 def test_logout_deletes_the_keychain_entry(fake_keyring, monkeypatch):

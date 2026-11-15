@@ -43,11 +43,14 @@ through the stored password as above, so a profile that imported a session
 without ever storing a password needs one ``hermes pandora login`` before
 its first 401.
 
-Credentials flow ONLY through Hermes's secret scope
+Credentials flow through Hermes's secret scope
 (``agent.secret_scope.get_secret``): the keychain secret source registered
 by the plugin, the active profile's ``.env``, any external secret source
 the user has configured, or the managed env layer
-(``$HERMES_MANAGED_DIR/.env``, ``/etc/hermes``) for all-profiles use. The
+(``$HERMES_MANAGED_DIR/.env``, ``/etc/hermes``) for all-profiles use — with
+a direct OS-keychain read as the password's fallback when the scope has
+nothing (Hermes only APPLIES plugin-registered sources for profiles that
+declare a ``secrets:`` block; the plugin must work with zero config). The
 plugin never reads another profile's files.
 
 Session state (token, cookie jar, device id) lives in the ACTIVE profile's
@@ -190,13 +193,31 @@ def capture_snippet(port: int = CAPTURE_PORT) -> str:
 
 # ── settings ────────────────────────────────────────────────────────────────
 
+def _keychain_password(email: str) -> str:
+    """The OS-keychain entry's password for ``email`` (``""`` when absent)."""
+    try:
+        from . import pandora_keychain
+
+        return pandora_keychain.fetch_password(email) if email else ""
+    except Exception:
+        return ""
+
+
 def _secret(name: str, default: str = "") -> str:
-    """Resolve a credential through Hermes's profile secret scope.
+    """Resolve a credential through Hermes's profile secret scope, then the OS keychain.
 
     ``get_secret`` reads the ACTIVE profile's scope only (its ``.env``, any
     external secret source, and the managed env layer) and never another
     profile's values. The email additionally falls back to the provider
     state's ``username`` (non-secret metadata).
+
+    The password additionally falls back to a direct OS-keychain read:
+    Hermes only *applies* plugin-registered secret sources for a profile
+    whose ``config.yaml`` declares a ``secrets:`` section
+    (``env_loader._apply_external_secret_sources`` / the routed hydrate path
+    both return early on an empty block), and a store plugin must not
+    require users to edit config. The scope still wins whenever it supplies
+    a value, so ``.env`` and external sources behave exactly as before.
     """
     try:
         from agent.secret_scope import get_secret
@@ -210,6 +231,10 @@ def _secret(name: str, default: str = "") -> str:
         value = load_state().get("username")
         if value:
             return str(value).strip()
+    elif name == "PANDORA_PASSWORD":
+        value = _keychain_password(_secret("PANDORA_EMAIL"))
+        if value:
+            return value.strip()
     return default
 
 
@@ -221,17 +246,21 @@ def credential_source() -> str:
     ``(from <source>)`` suffix names an external secret source; ``none`` =
     nothing resolvable.
     """
-    if not _secret("PANDORA_PASSWORD"):
-        return "none"
     try:
-        from agent.secret_scope import secret_source_label
+        from agent.secret_scope import get_secret, secret_source_label
 
-        label = secret_source_label("PANDORA_PASSWORD") or ""
+        scope_value = get_secret("PANDORA_PASSWORD")
+        label = (secret_source_label("PANDORA_PASSWORD") or "") if scope_value else ""
     except Exception:
-        label = ""
-    if "pandora_keychain" in label:
+        scope_value, label = None, ""
+    if scope_value:
+        if "keychain" in label.lower():
+            return "keychain"
+        return "env" + label
+    # Scope miss: _secret()'s direct keychain fallback is the source.
+    if _keychain_password(_secret("PANDORA_EMAIL")):
         return "keychain"
-    return "env" + label
+    return "none"
 
 
 def base_url() -> str:
