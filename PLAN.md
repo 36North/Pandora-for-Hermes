@@ -807,3 +807,33 @@ session*. Every "is the user signed in?" check must be a data question
 (`getStations > 0`) or a credential-login event, never a cookie or a token.
 The user's Chrome was simply not signed in to pandora.com — the flow now says
 so and asks for a one-time sign-in in the window it opened.
+
+### Why the copy can be signed out although Chrome is signed in (2026-11-14)
+
+User report: "in the Chrome setup with my profile, it is signed in", but every
+connect window came up signed out. Measured, not guessed:
+
+- `Chrome/User Data/Default/Network/Cookies` cannot even be opened read-only
+  while Chrome runs (`PermissionError`), so `snapshot_real_profile()` takes its
+  documented reuse path: *"reusing the last snapshot (logins as of that copy)"*.
+  No fresh cookie mirror happens at all.
+- The reused copy's cookie DB was 2 MB but held **10 cookies, every one created
+  that same minute** — google, onetrust and pandora guests, i.e. what the
+  launched window minted itself. Chrome had discarded everything it inherited.
+  A hot/torn SQLite copy does that: Chrome resets a cookie DB it cannot read.
+- `os_crypt.encrypted_key` in the copy's `Local State` is identical to the live
+  one, so DPAPI is not the blocker — torn copy / stale copy is.
+- The `lithiumSSO` cookie we kept "finding" is Pandora's **guest** SSO: it is
+  issued to anonymous visitors, which is why an SSO cookie never proved a
+  session and why `anonymousLogin` answered 200 with a real-looking token.
+
+Product response:
+
+- `live_profile_locked()` (probes the real cookie DB for `PermissionError`)
+  makes connect state the situation up front, and the anonymous-session refusal
+  now explains that a running Chrome is why the copy lacks the user's sign-in —
+  instead of telling a signed-in user they are signed out.
+- The supported automatic path is therefore: **fully quit Chrome** (including
+  background/tray processes) so the snapshot can mirror the cookie DB, then run
+  connect. Signing in inside the window remains the one-time alternative and is
+  the only path that also works with Chrome left open.

@@ -356,6 +356,46 @@ def snapshot_profile() -> str:
     return dst
 
 
+def _can_read(path: str) -> bool:
+    try:
+        with open(path, "rb"):
+            return True
+    except PermissionError:
+        return False
+    except OSError:
+        return True  # not a lock — let the snapshot path report it
+
+
+def live_profile_locked() -> bool:
+    """True when a running Chrome holds its cookie DB, so Hermes can only REUSE
+    the last completed profile copy.
+
+    Two consequences the caller must explain to the user: that copy's cookies
+    are as old as the copy, and a copy taken while Chrome was running can hold a
+    torn cookie DB which Chrome then discards at launch (a 2 MB DB with a
+    handful of rows is that signature). Either way the launched window may show
+    a signed-out pandora.com even though the user's own Chrome is signed in.
+    """
+    try:
+        src = _hermes_browser_helpers().real_profile_data_dir("chrome")
+    except Exception:
+        return False
+    if not src:
+        return False
+    candidates = [os.path.join(src, "Network", "Cookies")]
+    try:
+        candidates += [os.path.join(src, name, "Network", "Cookies")
+                       for name in os.listdir(src)
+                       if name == "Default" or name.startswith("Profile ")
+                       or name == "Guest Profile"]
+    except OSError:
+        pass
+    for path in candidates:
+        if os.path.isfile(path) and not _can_read(path):
+            return True
+    return False
+
+
 def _free_port() -> int:
     s = socket.socket()
     try:
@@ -496,7 +536,17 @@ def connect(*, wait: float = DEFAULT_WAIT, email: str = "", chrome_path: str = "
     log("Pandora connect — locating your browser…")
     exe = find_chrome(chrome_path)
     log(f"  browser: {exe}")
-    log("Copying the Chrome profile (Chrome must be closed)…")
+    locked = False
+    try:
+        locked = live_profile_locked()
+    except Exception:
+        locked = False
+    if locked:
+        log("  note: Chrome is running, so it holds its profile lock — the copy can")
+        log("  only reuse the last snapshot and may not carry your sign-in. Quitting")
+        log("  Chrome fully gives the automatic path; signing in in the window works")
+        log("  either way.")
+    log("Copying the Chrome profile…")
     dst = snapshot_profile()
     port = int(cdp_port) or _free_port()
     proc: Optional[subprocess.Popen] = None
@@ -574,8 +624,15 @@ def connect(*, wait: float = DEFAULT_WAIT, email: str = "", chrome_path: str = "
             # with an empty one — refuse instead.
             log("")
             log("Pandora returned an anonymous session (zero stations) — this")
-            log("browser profile is not signed in to pandora.com. Sign in there")
-            log("once, then run `hermes pandora connect` again.")
+            log("browser profile is not signed in to pandora.com.")
+            if locked:
+                log("Chrome was running while the profile was copied, so the copy")
+                log("could not inherit the sign-in you have in your own Chrome.")
+                log("Quit Chrome completely (including background/tray processes)")
+                log("and run connect again for the automatic path — or sign in in")
+                log("the window above, which needs no restart.")
+            else:
+                log("Sign in there once, then run `hermes pandora connect` again.")
             return ConnectResult(False, "anonymous_session",
                                  token_len=len(token),
                                  sso=bool(jar.get(pandora_auth.SSO_COOKIE_NAME)),

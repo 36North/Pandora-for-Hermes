@@ -435,6 +435,15 @@ switch and the chip appears live; no further restart needed.
 backend runs in the gateway, which v0.23+ isolates from plugin code. The plugin
 self-loads its package for this case; if you still see it, restart the gateway.
 
+**The connect window shows pandora.com signed out, although my own Chrome is
+signed in** — Chrome holds its profile locked while it runs (Windows denies
+reads of `Network/Cookies`), so connect can only reuse the last profile copy,
+and a copy taken mid-run can hand Chrome a torn cookie DB that it silently
+discards. Fully quit Chrome — including its background/tray processes, not just
+the windows — and run connect again for the automatic path. Signing in inside
+the window connect opens works either way, needs no restart, and is a one-time
+step: renewals stay passwordless afterwards.
+
 **"No stations found" / the dashboard is empty right after connecting** — the
 capture got Pandora's *anonymous* session, which happens when the browser
 profile it copied is not signed in to pandora.com (a stale `lithiumSSO` cookie

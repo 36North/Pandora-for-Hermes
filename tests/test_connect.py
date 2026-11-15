@@ -94,6 +94,7 @@ def _wire(monkeypatch, *, states, summary, payload, jar=None,
     monkeypatch.setattr(bc, "POLL_INTERVAL", 0)
     monkeypatch.setattr(bc, "find_chrome", lambda explicit="": "C:/fake/chrome.exe")
     monkeypatch.setattr(bc, "snapshot_profile", lambda: "C:/fake/profile-copy")
+    monkeypatch.setattr(bc, "live_profile_locked", lambda: False)
     monkeypatch.setattr(bc, "_free_port", lambda: 9444)
     monkeypatch.setattr(bc, "wait_for_cdp", lambda port, timeout=90.0: None)
     monkeypatch.setattr(bc, "page_ws_url", lambda port, timeout=30.0: "ws://fake")
@@ -366,6 +367,56 @@ def test_normalize_cookie_name():
     assert bc.normalize_cookie_name("lithiumSSO%3Apandora.prod") == "lithiumSSO:pandora.prod"
     assert bc.normalize_cookie_name("csrftoken") == "csrftoken"
     assert bc.normalize_cookie_name("a%20b") == "a b"
+
+
+def test_connect_explains_a_locked_profile(monkeypatch):
+    """Chrome running => the copy can only be the last snapshot. connect must say
+    so instead of blaming the account, because the user IS signed in in Chrome."""
+    payload = {"auth_token": TOKEN, "csrf_token": "", "cookies": {SSO: "v"}}
+    fakes, factory, verify = _wire(monkeypatch, states=[dict(ANON)] * 40,
+                                   summary={"ok": True, "source": "s", "tokenLen": 58,
+                                            "sso": True, "jarSize": 1},
+                                   payload=payload, verify=0)
+    monkeypatch.setattr(bc, "live_profile_locked", lambda: True)
+    lines: list[str] = []
+    result = bc.connect(wait=20, store=lambda *a, **k: None,
+                        _cdp_factory=factory, _verify=verify, log=lines.append)
+    assert not result.ok and result.reason == "anonymous_session"
+    text = "\n".join(lines)
+    assert "holds its profile lock" in text
+    assert "could not inherit the sign-in you have in your own Chrome" in text
+    assert "including background/tray" in text
+
+
+def test_live_profile_locked_reads_the_real_cookie_db(monkeypatch, tmp_path):
+    user_data = tmp_path / "User Data"
+    (user_data / "Default" / "Network").mkdir(parents=True)
+    cookies = user_data / "Default" / "Network" / "Cookies"
+    cookies.write_bytes(b"x")
+
+    class FakeHelpers:
+        @staticmethod
+        def real_profile_data_dir(browser):
+            assert browser == "chrome"
+            return str(user_data)
+
+    monkeypatch.setattr(bc, "_hermes_browser_helpers", lambda: FakeHelpers)
+    monkeypatch.setattr(bc, "_can_read", lambda path: True)
+    assert bc.live_profile_locked() is False
+
+    monkeypatch.setattr(bc, "_can_read", lambda path: False)   # a running Chrome
+    assert bc.live_profile_locked() is True
+
+    monkeypatch.setattr(bc, "_can_read", lambda path: True)
+    cookies.unlink()
+    assert bc.live_profile_locked() is False
+
+
+def test_live_profile_locked_is_false_when_helpers_fail(monkeypatch):
+    def boom():
+        raise RuntimeError("no hermes")
+    monkeypatch.setattr(bc, "_hermes_browser_helpers", boom)
+    assert bc.live_profile_locked() is False
 
 
 # ── CLI surface ─────────────────────────────────────────────────────────────
