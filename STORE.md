@@ -105,10 +105,11 @@ capabilities:
   email + password (`hermes pandora login`). By default the password is
   stored in the OS keychain (Windows Credential Manager on Windows, entry
   `Hermes pandora` / account email, via the plugin's `keyring` dependency —
-  no separate user install); when the keychain is unreachable, or when the
-  user passes `--save-to env`, the values are written as
-  `PANDORA_EMAIL`/`PANDORA_PASSWORD` into the ACTIVE profile's `.env` (or
-  the user's external secret source). Reads go through
+  no separate user install). The default never degrades to plaintext: if the
+  keychain is unreachable the password is NOT stored (the sign-in works for
+  the session; `--save-to auto`/`keychain` refuse), and `PANDORA_EMAIL`/
+  `PANDORA_PASSWORD` are written to the ACTIVE profile's `.env` only on the
+  explicit `--save-to env` opt-in. Reads go through
   `agent.secret_scope.get_secret`, and the keychain entry is ALSO a
   registered plugin secret source (applied when the profile declares a
   `secrets:` block) plus a direct fallback read in the plugin — so a

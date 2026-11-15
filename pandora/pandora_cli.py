@@ -4,9 +4,10 @@
 web login endpoint. On success the password is stored in the OS keychain
 (Windows Credential Manager on Windows, entry ``Hermes pandora`` / account
 email — shared by every Hermes profile of the OS user) via the ``keyring``
-package, so 401s re-login transparently; when the keychain is unreachable
-it is written to the active profile's ``.env`` instead (``--save-to``
-chooses: ``auto`` (default), ``keychain``, ``env``). Below the
+package, so 401s re-login transparently. The keychain is the only default:
+when it is unreachable the password is NOT stored (a plaintext ``.env``
+write happens only on the explicit ``--save-to env`` opt-in; ``auto`` and
+``keychain`` both refuse instead). Below the
 email/password prompts the CLI shows a "No account? Sign up" line with a
 clickable hyperlink (OSC 8, plus the bare URL as a fallback). The browser
 is only opened when the caller asks for it (``--signup``), never on a plain
@@ -171,8 +172,9 @@ def setup_parser(parser) -> None:  # noqa: ANN001 - argparse subparser
                        help="Open the Pandora sign-up page in your browser")
     login.add_argument("--save-to", choices=("auto", "keychain", "env"), default="auto",
                        help="Where to store the password: the OS keychain "
-                            "(default; falls back to .env when unreachable), "
-                            "keychain only, or the profile .env file only")
+                            "(default; refuses instead of writing a plaintext "
+                            "password when unreachable), same as keychain, or "
+                            "the profile .env file (explicit plaintext opt-in)")
 
     capture = sub.add_parser(
         "capture",
@@ -282,7 +284,8 @@ def cmd_login(args) -> int:
         print(f"  Password stored in the OS keychain ({pandora_auth.keychain_entry(email)}),")
         print("  so every Hermes profile of this OS user can renew without a password.")
     else:
-        print("  Password saved in this profile's .env (PANDORA_EMAIL/PANDORA_PASSWORD).")
+        print("  Password saved as PLAINTEXT in this profile's .env (--save-to env):")
+        print("  PANDORA_EMAIL / PANDORA_PASSWORD.")
 
     # Smoke-test the session and report the tier's allowed search/collection types.
     _verify_session()

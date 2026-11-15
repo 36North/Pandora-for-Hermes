@@ -44,16 +44,22 @@ def env_writer(monkeypatch):
     return writer
 
 
-def test_save_credentials_writes_the_declared_names(env_writer):
-    pandora_auth.save_credentials("me@example.com", "pw")
+def test_save_credentials_env_mode_writes_the_declared_names(env_writer):
+    pandora_auth.save_credentials("me@example.com", "pw", save_to="env")
     assert env_writer.saved == {"PANDORA_EMAIL": "me@example.com", "PANDORA_PASSWORD": "pw"}
 
 
 def test_save_credentials_skips_empty_values(env_writer):
-    pandora_auth.save_credentials("", "")
+    pandora_auth.save_credentials("", "", save_to="env")
     assert env_writer.saved == {}
-    pandora_auth.save_credentials("me@example.com", "")
+    pandora_auth.save_credentials("me@example.com", "", save_to="env")
     assert env_writer.saved == {"PANDORA_EMAIL": "me@example.com"}
+
+
+def test_save_credentials_auto_stores_nothing_without_a_password(env_writer):
+    # No keychain write is attempted and no plaintext .env lines appear.
+    assert pandora_auth.save_credentials("me@example.com", "") == "keychain"
+    assert env_writer.saved == {}
 
 
 def test_forget_credentials_removes_password_only_by_default(env_writer):

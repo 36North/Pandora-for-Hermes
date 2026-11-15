@@ -130,10 +130,15 @@ def test_save_credentials_auto_prefers_the_keychain_and_scrubs_env(fake_keyring,
     assert env_writer.removed == ["PANDORA_PASSWORD", "PANDORA_EMAIL"]
 
 
-def test_save_credentials_auto_falls_back_to_env(monkeypatch, env_writer):
+def test_save_credentials_auto_refuses_instead_of_writing_plaintext(monkeypatch, env_writer):
+    """The default must never degrade to a plaintext .env password."""
     _unavailable(monkeypatch)
-    assert pandora_auth.save_credentials("me@example.com", "pw") == "env"
-    assert env_writer.saved == {"PANDORA_EMAIL": "me@example.com", "PANDORA_PASSWORD": "pw"}
+    with pytest.raises(pandora_auth.PandoraAuthError) as err:
+        pandora_auth.save_credentials("me@example.com", "pw")
+    assert err.value.code == "pandora_keychain_unavailable"
+    assert "NOT stored" in str(err.value)
+    assert "--save-to env" in str(err.value)
+    assert env_writer.saved == {}
 
 
 def test_save_credentials_keychain_only_raises_when_unreachable(monkeypatch):

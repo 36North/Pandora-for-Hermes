@@ -119,7 +119,7 @@ if you use either, follow up with the script to finish. Details:
 | Command | What it does |
 |---|---|
 | `hermes pandora status` | Login state, account, credential source, device id, player state, output |
-| `hermes pandora login` | **Sign in** with email + password. The password is stored in the OS keychain (Windows Credential Manager on Windows, entry `Hermes pandora` / your account email — shared by every Hermes profile of the OS user); `--save-to env` keeps it in the profile `.env` instead, `--save-to keychain` refuses the fallback |
+| `hermes pandora login` | **Sign in** with email + password. The password is stored in the OS keychain (Windows Credential Manager on Windows, entry `Hermes pandora` / your account email — shared by every Hermes profile of the OS user). There is no silent plaintext fallback: if the keychain is unreachable the password is NOT stored (the sign-in still works until the token lapses), unless you explicitly opt in with `--save-to env` (plaintext `.env`) |
 | `hermes pandora logout` | Remove the session and the stored password (`--keep-credentials` keeps the email/password) |
 | `hermes pandora setup` | Download/verify the portable mpv (`--force`, `--url`) |
 | `hermes pandora capture` | PerimeterX fallback: listen for a session from your signed-in browser (`--port`, `--wait`, `--no-browser`) |
@@ -372,7 +372,7 @@ is rebuilt (core behavior, the same for every plugin).
 
 | Variable | Purpose |
 |---|---|
-| `PANDORA_EMAIL` / `PANDORA_PASSWORD` | Only relevant if you keep them in a file: by default `pandora login` stores the password in the **OS keychain** (Windows Credential Manager) and writes nothing to disk. If you opt into the file fallback (`--save-to env`) or configure an external secret source, the values land in the **active profile's** secret scope (`.env`, or your external secret source). Put them in the managed env layer instead and every profile shares one login |
+| `PANDORA_EMAIL` / `PANDORA_PASSWORD` | Only relevant if you keep them in a file: by default `pandora login` stores the password in the **OS keychain** (Windows Credential Manager) and writes nothing to disk. The plugin never falls back to a file on its own — a plaintext `.env` entry appears only if you opt in with `--save-to env`, or you configure an external secret source; either way the values land in the **active profile's** secret scope. Put them in the managed env layer instead and every profile shares one login |
 | `PANDORA_API_BASE_URL` | Override the Pandora web API base (default `https://www.pandora.com`) |
 | `PANDORA_MPV_PATH` | Use this mpv; wins over the downloaded build |
 | `PANDORA_MPV_URL` | Portable mpv zip for `pandora setup` / first play (default: the official `mpv-player/mpv` v0.42.0 Windows build, SHA-256 pinned in code) |
@@ -387,7 +387,7 @@ is rebuilt (core behavior, the same for every plugin).
 |---|---|
 | `<active profile>/auth.json` → `providers.pandora` | session token, device id, account — per profile (Spotify convention) |
 | OS keychain (Windows Credential Manager / macOS Keychain) | the `pandora login` password, entry `Hermes pandora` / your account email (default) — shared by every profile of the OS user, never written to disk |
-| `<active profile>/.env` | `PANDORA_EMAIL` + `PANDORA_PASSWORD` — only when the keychain is unreachable or you chose `--save-to env` |
+| `<active profile>/.env` | `PANDORA_EMAIL` + `PANDORA_PASSWORD` — only with the explicit `--save-to env` opt-in (the default refuses instead of writing plaintext) |
 | `$HERMES_MANAGED_DIR/.env` | **optional** — the same two values here serve every profile, so one login covers all of them |
 | `<launch home>/plugin-data/pandora/bin/` | downloaded mpv + its licenses (shared across profiles) |
 | `<launch home>/plugin-data/pandora/diag.log` | cast/audio diagnostics (JSON lines, rotated) |
@@ -489,8 +489,11 @@ without it the gateway's file logging can go quiet. The plugin writes
   (or an external secret source you configure). By default `hermes pandora
   login` never writes the password to a file: it stores it in the OS keychain
   (Windows Credential Manager, entry `Hermes pandora` / your account email),
-  which Windows encrypts with your own login; `pandora login --save-to env`
-  opts into the `.env` file instead. The plugin keeps no other credential
+  which Windows encrypts with your own login. There is no silent plaintext
+  fallback: when the keychain is unreachable the default `--save-to auto`
+  refuses to store the password at all (the session still works until the
+  token lapses); only the explicit `pandora login --save-to env` opts into
+  the plaintext `.env` file. The plugin keeps no other credential
   store of its own and never touches another profile's files. `hermes pandora
   status` reports `Creds: keychain` (or `env`, with a `(from <source>)`
   suffix naming an external secret source). `hermes pandora logout` removes

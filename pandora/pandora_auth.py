@@ -268,20 +268,23 @@ def base_url() -> str:
 
 
 def save_credentials(email: str, password: str, *, save_to: str = "auto") -> str:
-    """Persist credentials: the OS keychain when reachable, else this profile's ``.env``.
+    """Persist credentials: the OS keychain by default — never plaintext without consent.
 
     ``save_to`` decides where:
 
     * ``auto`` (default) — the OS keychain (Windows Credential Manager /
-      macOS Keychain / Secret Service) via the optional ``keyring`` package;
-      falls back to the profile ``.env`` when the keychain is unreachable.
-    * ``keychain`` — keychain only; raises :class:`PandoraAuthError` when the
-      keychain is unreachable.
-    * ``env`` — the profile ``.env`` file only (the pre-keychain behavior).
+      macOS Keychain / Secret Service) via the plugin's ``keyring``
+      dependency. When the keychain is unreachable the password is NOT
+      stored anywhere and :class:`PandoraAuthError` says so — failing the
+      default is preferred over silently writing a plaintext password.
+    * ``keychain`` — same as ``auto`` (kept for explicitness/compatibility).
+    * ``env`` — explicit opt-in only: write ``PANDORA_EMAIL`` /
+      ``PANDORA_PASSWORD`` to the ACTIVE profile's ``.env`` (plaintext on
+      disk; the user must have asked for it).
 
-    A successful keychain write removes the plaintext ``.env`` lines, so the
-    password lives in exactly one place (PLAN.md §10). Returns ``"keychain"``
-    or ``"env"``. ``hermes_cli.config.save_env_value`` is Hermes's own
+    A successful keychain write removes any plaintext ``.env`` lines, so the
+    password lives in exactly one place. Returns ``"keychain"`` or
+    ``"env"``. ``hermes_cli.config.save_env_value`` is Hermes's own
     ``.env`` writer (it refreshes the secret-scope cache), so ``.env`` values
     land exactly where ``get_secret`` reads them; this function never touches
     another profile.
@@ -291,7 +294,9 @@ def save_credentials(email: str, password: str, *, save_to: str = "auto") -> str
         raise PandoraAuthError(
             f"Unknown save target {save_to!r}; use auto, keychain or env.",
             code="pandora_bad_save_target")
-    if mode in {"auto", "keychain"} and email and password:
+    if mode in {"auto", "keychain"}:
+        if not (email and password):
+            return "keychain"  # nothing to store
         from . import pandora_keychain
 
         if pandora_keychain.store_password(email, password):
@@ -300,13 +305,14 @@ def save_credentials(email: str, password: str, *, save_to: str = "auto") -> str
             remove_env_value("PANDORA_PASSWORD")
             remove_env_value("PANDORA_EMAIL")
             return "keychain"
-        if mode == "keychain":
-            raise PandoraAuthError(
-                "The OS keychain is unreachable ("
-                + pandora_keychain.available()
-                + "), so the password was not stored. Install the keychain "
-                "extra (`keyring`) or use `--save-to env`.",
-                code="pandora_keychain_unavailable")
+        raise PandoraAuthError(
+            "The OS keychain is unreachable ("
+            + pandora_keychain.available()
+            + "), so the password was NOT stored. The sign-in above still "
+            "works until the token expires. If you accept a plaintext copy, "
+            "re-run with `--save-to env`; the plugin never writes plaintext "
+            "passwords by default.",
+            code="pandora_keychain_unavailable")
     from hermes_cli.config import save_env_value
 
     if email:

@@ -1054,3 +1054,20 @@ Note for future debugging: this shell's PYTHONPATH (a hermes installs venv)
 breaks keyring auto-detection, but it is shell-local (not in HKCU/HKLM
 Environment), so the desktop gateway is unaffected; `pandora_keychain`
 falls through to the explicit WinVault probe where auto-detection fails.
+
+### §13 addendum 2 (2026-11-15, v0.5.1): no silent plaintext fallback
+
+User policy: "I don't want to store a user's password [in .env]".
+`save_credentials(auto)` previously degraded to a plaintext `.env` write when
+the keychain was unreachable — silently. Now `auto` == `keychain`: the
+keychain write is attempted and, when it fails, PandoraAuthError
+(`pandora_keychain_unavailable`) refuses — nothing is stored, the message
+says so, and it points at the explicit `--save-to env` opt-in.
+`--save-to env` is the only plaintext path and now prints a PLAINTEXT
+warning. Empty values store nothing (auto) / skip empty entries (env).
+READS are unchanged: a user's own `PANDORA_*` lines in `.env`, the managed
+env layer, or an external secret source still resolve as before — the change
+only governs where `login` WRITES. Tests 132 (+1: the refusal asserts no
+.env write happened), docs updated (both READMEs, shipped pandora-usage
+skill, STORE.md, plugin.yaml env description), CLI help rewritten.
+Version 0.5.1.
