@@ -52,7 +52,7 @@ hermes -p <profile> pandora login     # sign in — the password is stored in th
 
 ```bash
 hermes -p <profile> plugins install 36North/Pandora-for-Hermes#pandora --yes-deps --enable
-hermes -p <profile> gateway restart   # if the installer says the gateway needs it
+hermes gateway restart               # if the installer says the gateway needs it
 hermes -p <profile> pandora setup
 hermes -p <profile> pandora login     # sign in (email + password)
 hermes -p <profile> tools enable pandora
@@ -68,7 +68,7 @@ tools then work from the terminal and with the agent, no desktop app required
 
 ```bash
 hermes -p <profile> plugins install 36North/Pandora-for-Hermes#pandora --yes-deps --enable
-hermes -p <profile> gateway restart   # if the installer says the gateway needs it
+hermes gateway restart               # if the installer says the gateway needs it
 hermes -p <profile> pandora setup
 hermes -p <profile> pandora login     # sign in (email + password)
 hermes -p <profile> tools enable pandora
