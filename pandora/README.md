@@ -119,7 +119,7 @@ if you use either, follow up with the script to finish. Details:
 | Command | What it does |
 |---|---|
 | `hermes pandora status` | Login state, account, device id, player state, output |
-| `hermes pandora connect` | **Recommended sign-in.** Opens Chrome, lets pandora.com sign in by itself, stores the session — nothing credential-shaped is stored (`--wait`, `--email`, `--chrome`, `--keep-open`) |
+| `hermes pandora connect` | **Recommended sign-in.** Opens Chrome; if that browser is already signed in to pandora.com the session is captured at once, otherwise you sign in once in the window. Captures only a session — nothing credential-shaped is stored (`--wait`, `--email`, `--chrome`, `--keep-open`) |
 | `hermes pandora login` | Email + password sign-in — fallback for headless machines (`--email`, `--no-browser`, `--signup`) |
 | `hermes pandora logout` | Remove the session (`--keep-credentials` keeps email/password) |
 | `hermes pandora setup` | Download/verify the portable mpv (`--force`, `--url`) |
@@ -434,6 +434,12 @@ switch and the chip appears live; no further restart needed.
 **`503 The Pandora agent plugin is not loaded in this process`** — the dashboard
 backend runs in the gateway, which v0.23+ isolates from plugin code. The plugin
 self-loads its package for this case; if you still see it, restart the gateway.
+
+**"No stations found" / the dashboard is empty right after connecting** — the
+capture got Pandora's *anonymous* session, which happens when the browser
+profile it copied is not signed in to pandora.com (a stale `lithiumSSO` cookie
+is not enough). `connect` now detects this and refuses to store it; run it
+again and complete the sign-in in the window it opens.
 
 **Login is blocked (PerimeterX / 403)** — Pandora occasionally refuses scripted
 logins. Use `hermes pandora connect`: it opens a Chrome window on a copy of your

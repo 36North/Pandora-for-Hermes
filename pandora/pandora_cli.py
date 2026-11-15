@@ -299,10 +299,10 @@ def cmd_connect(args) -> int:
 
     print("Pandora connect")
     print("---------------")
-    print("A Chrome window will open, sign in to pandora.com by itself and close.")
-    print("No password is needed and nothing credential-shaped is stored.")
-    print("Close every Chrome window first (connect needs a moment of exclusive")
-    print("access to your Chrome profile).\n")
+    print("A Chrome window will open; if your browser is already signed in to")
+    print("pandora.com the session is captured and the window closes by itself.")
+    print("Otherwise sign in once in that window — nothing credential-shaped is")
+    print("stored either way.\n")
 
     try:
         result = bc.connect(wait=wait, email=email,
@@ -315,7 +315,12 @@ def cmd_connect(args) -> int:
         return 1
 
     if not result.ok:
-        if result.reason == "signin_incomplete":
+        if result.reason == "anonymous_session":
+            print("\nPandora only gave an anonymous session — this Chrome profile")
+            print("is not signed in to pandora.com. Sign in there once (in the")
+            print("window connect opens, or in Chrome itself) and run")
+            print("`hermes pandora connect` again.")
+        elif result.reason == "signin_incomplete":
             print("\nNo Pandora session was captured — the sign-in in the browser")
             print("window did not complete. Run `hermes pandora connect` again and")
             print("finish signing in there.")
@@ -326,6 +331,8 @@ def cmd_connect(args) -> int:
         return 1
 
     print(f"\nSession captured from pandora.com ({result.source or 'browser'}).")
+    if result.stations > 0:
+        print(f"  Account confirmed: {result.stations} station(s) visible to this session.")
     if result.sso:
         print("  SSO cookie captured — renewals are now passwordless "
               "(valid ~1 year, refreshed by use).")

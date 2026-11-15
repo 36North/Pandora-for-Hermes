@@ -768,3 +768,42 @@ HttpOnly cookies are included; percent-encoded CDP names are normalized) →
   (user's real Chrome profile): captured `page-/api/v1/auth/anonymousLogin`,
   stored `auth_type = browser`, SSO cookie present, **no password anywhere**,
   tier verified as Plus (`search=PC, PE, SF, ST`).
+
+### Live failure and fix (2026-11-14, same day)
+
+First live run: the window flashed for ~1 s and the dashboard showed
+*"Nothing playing / No stations found"*. Diagnosis via a full-traffic probe
+(`probe7.py`, every pandora.com API call with request headers and bodies):
+
+- The page rendered the signed-out home page ("View Plans / Sign Up / Log In")
+  while still carrying a `lithiumSSO` cookie — the cookie was present but
+  **stale/revoked**. Cookie presence is not evidence of a session.
+- The SPA called `POST /api/v1/auth/anonymousLogin`, got **200 with a 58-char
+  `authToken` and a listener id**, then `POST /api/v1/station/getStations`
+  → `totalStations: 0`. So the anonymous token is byte-for-byte the same shape
+  as the account token, and the old instrumentation ("first 200 with
+  authToken") accepted it. `listenerTemplate.searchTypes` (PC/PE/SF/ST) is
+  identical for anonymous listeners, so it was never a Plus signal either.
+
+Fix, in `pandora_browser_connect.py`:
+
+- Instrumentation records token provenance (`accountToken` only from
+  `auth/login`/`deviceLogin`) and the SPA's own `getStations` count.
+- `is_signed_in()` gate + `wait_decision()`: a token alone is never "done";
+  the page must show stations, or a real credential login must have happened.
+  With neither, the flow prompts at 15 s, navigates the window to
+  `/account/sign-in`, and keeps waiting until `--wait`.
+- Harvest: prefer the `auth/login` token; accept the page token only with
+  `stations > 0`; the direct `anonymousLogin` fallback calls `getStations` with
+  that token and is rejected at zero.
+- `verify_token()` (direct REST `station/getStations`, deliberately NOT through
+  `PandoraClient`, which persists cookies and self-heals on 401) runs
+  **before** storing: `0` stations → `anonymous_session`, nothing stored, so a
+  real session is never clobbered by an empty one.
+- `status`/connect output now prints the station count as the account proof.
+
+Lesson worth keeping: on Pandora, *an anonymous listener is a fully functional
+session*. Every "is the user signed in?" check must be a data question
+(`getStations > 0`) or a credential-login event, never a cookie or a token.
+The user's Chrome was simply not signed in to pandora.com — the flow now says
+so and asks for a one-time sign-in in the window it opened.

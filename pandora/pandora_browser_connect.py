@@ -7,10 +7,13 @@ How it works (all of it observed from pandora.com's own behaviour):
 2. A *windowed* Chrome is launched on the copy with a loopback CDP port.
    Headless is never used: Pandora's SSO exchange and PerimeterX reject
    headless fingerprints.
-3. The page is navigated to pandora.com. The long-lived ``lithiumSSO:pandora.prod``
-   cookie signs the tab in by itself, and the page's own session bootstrap
-   (``/api/v1/auth/anonymousLogin``) answers with the account's ``authToken``
-   and listener profile — the server resolves the user from the SSO cookie.
+3. The page is navigated to pandora.com. If the copy carries a *valid*
+   ``lithiumSSO:pandora.prod`` cookie the page signs itself in; the capture is
+   only accepted once that is provable — the SPA's own station list comes back
+   with stations, or a real ``auth/login`` completed in the page. A stale
+   cookie yields an *anonymous* session (an anonymous listener with zero
+   stations): the page's bootstrap will happily hand out an anonymous
+   ``authToken``, which is why cookie presence is never taken as a session.
 4. An instrumentation script installed before navigation records those
    responses; the token is read back over CDP. No password is typed, stored
    or transmitted, and no console snippet is needed.
@@ -58,6 +61,7 @@ class ConnectResult:
     token_len: int = 0
     sso: bool = False
     jar_size: int = 0
+    stations: int = -1
     elapsed: float = 0.0
 
 
@@ -66,20 +70,25 @@ class ConnectResult:
 INSTRUMENT_JS = r"""
 (() => {
   if (window.__pdc) return;
-  window.__pdc = { calls: [], token: '', source: '' };
+  window.__pdc = { calls: [], token: '', source: '', accountToken: '', stations: -1 };
   const isApi = (u) => /pandora\.com\/(api|account)|\/api\/v1/i.test(String(u || ''));
-  const tokenFrom = (text) => {
-    try {
-      const j = JSON.parse(text);
-      if (j && typeof j.authToken === 'string' && j.authToken) return j.authToken;
-    } catch (e) {}
-    return '';
-  };
-  const record = (url, status, body) => {
-    window.__pdc.calls.push({ url: String(url).slice(0, 120), status });
-    if (!window.__pdc.token && status === 200 && body) {
-      const t = tokenFrom(body);
-      if (t) { window.__pdc.token = t; window.__pdc.source = 'page-' + String(url).split('?')[0]; }
+  const record = (url, status, text) => {
+    const u = String(url || '').split('?')[0];
+    window.__pdc.calls.push({ url: u.slice(0, 120), status });
+    if (status !== 200 || !text) return;
+    let j = null;
+    try { j = JSON.parse(text); } catch (e) { return; }
+    if (!j || typeof j !== 'object') return;
+    if (typeof j.authToken === 'string' && j.authToken) {
+      window.__pdc.token = j.authToken;
+      window.__pdc.source = 'page-' + u;
+      // A token that came out of a credential login is the account's, always.
+      if (/auth\/(login|deviceLogin)/i.test(u)) window.__pdc.accountToken = j.authToken;
+    }
+    if (/station\/getStations/i.test(u)) {
+      const n = (typeof j.totalStations === 'number') ? j.totalStations
+              : (Array.isArray(j.stations) ? j.stations.length : -1);
+      if (n >= 0) window.__pdc.stations = n;
     }
   };
   const of = window.fetch;
@@ -112,8 +121,9 @@ JSON.stringify({
   onSignIn: /sign-in/.test(location.href),
   sso: document.cookie.indexOf('lithiumSSO') >= 0,
   token: (window.__pdc && window.__pdc.token) ? window.__pdc.token.length : 0,
-  source: (window.__pdc && window.__pdc.source) || '',
-  nCalls: window.__pdc ? window.__pdc.calls.length : -1
+  account: !!(window.__pdc && window.__pdc.accountToken),
+  stations: (window.__pdc && typeof window.__pdc.stations === 'number') ? window.__pdc.stations : -1,
+  source: (window.__pdc && window.__pdc.source) || ''
 })
 """
 
@@ -121,23 +131,49 @@ JSON.stringify({
 # returns a summary (never the secret itself).
 HARVEST_JS = r"""
 (async () => {
-  let token = (window.__pdc && window.__pdc.token) || '';
-  let source = (window.__pdc && window.__pdc.source) || '';
+  const P = window.__pdc || {};
+  const stations = (typeof P.stations === 'number') ? P.stations : -1;
+  let token = P.accountToken || '';
+  let source = P.accountToken ? 'account-login' : '';
+  if (!token && P.token && stations > 0) {
+    token = P.token;
+    source = P.source || 'page';
+  }
   if (!token) {
-    for (const m of ['GET', 'POST']) {
-      try {
+    // Last resort: ask the server directly, then prove the account by its
+    // station list. An anonymous listener answers with zero stations and is
+    // rejected rather than stored.
+    try {
+      for (const m of ['POST', 'GET']) {
         const res = await fetch('/api/v1/auth/anonymousLogin', {
           method: m, credentials: 'include',
           headers: m === 'POST' ? { 'Content-Type': 'application/json' } : {}
         });
-        if (res.status === 200) {
-          const j = await res.json().catch(() => null);
-          if (j && j.authToken) { token = j.authToken; source = 'direct-anonymousLogin'; break; }
+        if (res.status !== 200) continue;
+        const j = await res.json().catch(() => null);
+        if (!j || !j.authToken) continue;
+        const csrf = ((document.cookie.match(/csrftoken=([^;]+)/) || [])[1]) || '';
+        const st = await fetch('/api/v1/station/getStations', {
+          method: 'POST', credentials: 'include',
+          headers: { 'Content-Type': 'application/json',
+                     'X-AuthToken': j.authToken,
+                     'X-CsrfToken': decodeURIComponent(csrf) },
+          body: '{}'
+        }).catch(() => null);
+        let n = -1;
+        if (st && st.status === 200) {
+          const sj = await st.json().catch(() => null);
+          if (sj) n = (typeof sj.totalStations === 'number') ? sj.totalStations
+                  : (Array.isArray(sj.stations) ? sj.stations.length : -1);
         }
-      } catch (e) {}
-    }
+        if (n > 0) { token = j.authToken; source = 'direct-anonymousLogin'; break; }
+      }
+    } catch (e) {}
   }
-  if (!token) { window.__pd_payload = ''; return JSON.stringify({ ok: false, source: source }); }
+  if (!token) {
+    window.__pd_payload = '';
+    return JSON.stringify({ ok: false, source: source, stations: stations });
+  }
   const cookies = {};
   for (const part of document.cookie.split(/;\s*/)) {
     const i = part.indexOf('=');
@@ -229,26 +265,37 @@ class CDPSession:
 
 # ── waiting logic (pure, unit-tested) ───────────────────────────────────────
 
+def is_signed_in(state: dict[str, Any]) -> bool:
+    """True only when the page is provably acting as the *account*.
+
+    Cookie presence is not evidence: a stale ``lithiumSSO`` cookie still yields
+    a perfectly usable anonymous listener with zero stations.
+    """
+    if state.get("account"):
+        return True
+    try:
+        return int(state.get("stations", -1)) > 0
+    except (TypeError, ValueError):
+        return False
+
+
 def wait_decision(state: dict[str, Any], *, elapsed: float, retries: int,
                   prompted: bool, wait: float) -> str:
     """Decide what to do next given one page probe result.
 
     Returns: "done" | "retry_nav" | "prompt_signin" | "wait" | "timeout".
     """
-    if state.get("token"):
+    if state.get("token") and is_signed_in(state):
         return "done"
     if elapsed >= wait:
         return "timeout"
-    if state.get("onSignIn"):
-        if state.get("sso") and retries < NAV_RETRIES and elapsed >= 4.0:
-            # SSO is present but the SPA rendered the sign-in route (it
-            # occasionally needs a second document request) — re-navigate.
-            return "retry_nav"
-        if not state.get("sso"):
-            if not prompted and elapsed >= PROMPT_AFTER:
-                return "prompt_signin"
-            return "wait"
-        return "wait"
+    if (state.get("onSignIn") and state.get("sso") and not prompted
+            and retries < NAV_RETRIES and elapsed >= 4.0):
+        # SSO is present but the SPA rendered the sign-in route (it
+        # occasionally needs a second document request) — re-navigate once.
+        return "retry_nav"
+    if not prompted and elapsed >= PROMPT_AFTER and not is_signed_in(state):
+        return "prompt_signin"
     return "wait"
 
 
@@ -381,6 +428,54 @@ def kill_browser(proc: Optional[subprocess.Popen]) -> None:
         pass
 
 
+def verify_token(token: str, csrf: str, jar: dict[str, str],
+                 *, timeout: float = 20.0) -> Optional[int]:
+    """Station count seen by this exact token (None when it can't be checked).
+
+    Direct REST call, deliberately *not* through PandoraClient: the client
+    persists rotated cookies and self-heals on 401, and this check must not
+    touch the stored session before the session is known to be the account.
+    """
+    try:
+        import httpx
+    except Exception:  # pragma: no cover - httpx is a hard dependency
+        return None
+    try:
+        from .pandora_client import USER_AGENT
+    except Exception:  # pragma: no cover
+        USER_AGENT = "Mozilla/5.0"
+    try:
+        client = httpx.Client(timeout=timeout, follow_redirects=True)
+        try:
+            for name, value in jar.items():
+                try:
+                    client.cookies.set(name, value, domain=".pandora.com")
+                except Exception:
+                    pass
+            resp = client.post(
+                "https://www.pandora.com/api/v1/station/getStations",
+                headers={"Content-Type": "application/json",
+                         "Accept": "*/*",
+                         "User-Agent": USER_AGENT,
+                         "Origin": "https://www.pandora.com",
+                         "Referer": "https://www.pandora.com/",
+                         "X-AuthToken": token,
+                         "X-CsrfToken": csrf},
+                json={})
+        finally:
+            client.close()
+        if resp.status_code != 200:
+            return None
+        payload = resp.json()
+        total = payload.get("totalStations")
+        if isinstance(total, int):
+            return total
+        stations = payload.get("stations")
+        return len(stations) if isinstance(stations, list) else None
+    except Exception:
+        return None
+
+
 # ── the flow ────────────────────────────────────────────────────────────────
 
 def connect(*, wait: float = DEFAULT_WAIT, email: str = "", chrome_path: str = "",
@@ -388,12 +483,14 @@ def connect(*, wait: float = DEFAULT_WAIT, email: str = "", chrome_path: str = "
             log: Callable[[str], None] = print,
             store: Optional[Callable[..., Any]] = None,
             _cdp_factory: Optional[Callable[[str], Any]] = None,
+            _verify: Optional[Callable[[str, str, dict], Optional[int]]] = None,
             ) -> ConnectResult:
     """Run the full automatic capture. Raises ConnectError on setup failures."""
     from . import pandora_auth
 
     t0 = time.time()
     store = store or pandora_auth.import_session
+    verify = _verify or verify_token
     cdp_factory = _cdp_factory or CDPSession
 
     log("Pandora connect — locating your browser…")
@@ -435,10 +532,14 @@ def connect(*, wait: float = DEFAULT_WAIT, email: str = "", chrome_path: str = "
             elif action == "prompt_signin":
                 prompted = True
                 log("")
-                log("No saved Pandora session was found in this browser profile.")
-                log("Sign in in the window that just opened — it closes by itself")
-                log(f"once the session is captured (waiting up to {int(wait)} s).")
+                log("This browser profile has no active Pandora session.")
+                log("Sign in with your Pandora account in the window that just opened —")
+                log(f"the capture finishes by itself (waiting up to {int(wait)} s).")
                 log("")
+                try:
+                    cdp.navigate("https://www.pandora.com/account/sign-in")
+                except Exception:
+                    pass
 
         summary_raw = cdp.evaluate(HARVEST_JS, await_promise=True)
         try:
@@ -466,12 +567,30 @@ def connect(*, wait: float = DEFAULT_WAIT, email: str = "", chrome_path: str = "
         except Exception:
             pass
         csrf = str(payload.get("csrf_token") or jar.get("csrftoken") or "")
+        stations = verify(token, csrf, jar)
+        if stations == 0:
+            # Pandora hands out a fully functional *anonymous* listener when the
+            # profile is not signed in. Storing it would replace a real session
+            # with an empty one — refuse instead.
+            log("")
+            log("Pandora returned an anonymous session (zero stations) — this")
+            log("browser profile is not signed in to pandora.com. Sign in there")
+            log("once, then run `hermes pandora connect` again.")
+            return ConnectResult(False, "anonymous_session",
+                                 token_len=len(token),
+                                 sso=bool(jar.get(pandora_auth.SSO_COOKIE_NAME)),
+                                 jar_size=len(jar), stations=0,
+                                 elapsed=time.time() - t0)
+        if stations is None:
+            log("  (could not confirm the station list — storing anyway)")
         username = (email or "").strip()
         store(token, csrf, username, cookies=jar)
         return ConnectResult(True, source=str(summary.get("source") or ""),
                              token_len=len(token),
                              sso=bool(jar.get(pandora_auth.SSO_COOKIE_NAME)),
-                             jar_size=len(jar), elapsed=time.time() - t0)
+                             jar_size=len(jar),
+                             stations=-1 if stations is None else int(stations),
+                             elapsed=time.time() - t0)
     finally:
         if cdp is not None and not keep_open:
             cdp.close()

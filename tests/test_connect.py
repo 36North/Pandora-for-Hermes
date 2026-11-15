@@ -1,7 +1,8 @@
 """Tests for the automated browser connect flow (``hermes pandora connect``).
 
-Everything is hermetic: the CDP session, browser launch, profile snapshot and
-store call are faked; the clock is simulated so the wait loop is instant.
+Everything is hermetic: the CDP session, browser launch, profile snapshot, the
+token verifier and the store call are faked; the clock is simulated so the wait
+loop is instant.
 """
 
 from __future__ import annotations
@@ -77,8 +78,16 @@ class FakeCDP:
 TOKEN = "T" * 58
 SSO = "lithiumSSO:pandora.prod"
 
+# A signed-in page: the SPA's own station list came back non-empty.
+SIGNED_IN = {"token": 58, "onSignIn": False, "sso": True, "stations": 12,
+             "source": "page-/api/v1/auth/anonymousLogin"}
+# Signed out: Pandora still hands out an anonymous listener with no stations.
+ANON = {"token": 58, "onSignIn": False, "sso": True, "stations": 0,
+        "source": "page-/api/v1/auth/anonymousLogin"}
 
-def _wire(monkeypatch, *, states, summary, payload, jar=None, launch_recorder=None):
+
+def _wire(monkeypatch, *, states, summary, payload, jar=None,
+          verify=None, launch_recorder=None):
     """Patch every side-effecting seam in bc.connect."""
     fakes: dict[str, object] = {}
     monkeypatch.setattr(bc, "time", FakeTime())
@@ -109,14 +118,42 @@ def _wire(monkeypatch, *, states, summary, payload, jar=None, launch_recorder=No
         return cdp
 
     fakes["made"] = made
-    return fakes, _factory
+    fakes["verify_calls"] = []
+
+    def _verify(token, csrf, jar):
+        fakes["verify_calls"].append((token, csrf, dict(jar)))
+        return verify
+
+    return fakes, _factory, _verify
 
 
 # ── wait_decision matrix ────────────────────────────────────────────────────
 
-def test_wait_decision_token_means_done():
-    assert bc.wait_decision({"token": 58}, elapsed=1, retries=0,
+def test_wait_decision_signed_in_means_done():
+    assert bc.wait_decision({"token": 58, "stations": 12}, elapsed=1, retries=0,
                             prompted=False, wait=180) == "done"
+    assert bc.wait_decision({"token": 58, "account": True, "stations": 0},
+                            elapsed=1, retries=0, prompted=False,
+                            wait=180) == "done"
+
+
+def test_wait_decision_anonymous_token_is_not_done():
+    # The bug this guards: an anonymous listener has a perfectly good token.
+    assert bc.wait_decision({"token": 58, "stations": 0}, elapsed=1,
+                            retries=0, prompted=False, wait=180) == "wait"
+    assert bc.wait_decision({"token": 58, "stations": -1}, elapsed=1,
+                            retries=0, prompted=False, wait=180) == "wait"
+    assert bc.wait_decision({"token": 58, "stations": 0},
+                            elapsed=bc.PROMPT_AFTER, retries=0,
+                            prompted=False, wait=180) == "prompt_signin"
+
+
+def test_is_signed_in():
+    assert bc.is_signed_in({"account": True}) is True
+    assert bc.is_signed_in({"stations": 3}) is True
+    assert bc.is_signed_in({"stations": 0}) is False
+    assert bc.is_signed_in({}) is False
+    assert bc.is_signed_in({"stations": "nope"}) is False
 
 
 def test_wait_decision_timeout():
@@ -153,14 +190,14 @@ def test_wait_decision_home_without_token_keeps_waiting():
 def test_connect_happy_path(monkeypatch):
     payload = {"auth_token": TOKEN, "csrf_token": "csrf123",
                "cookies": {SSO: "sso-value", "csrftoken": "csrf123"}}
-    fakes, factory = _wire(
+    fakes, factory, verify = _wire(
         monkeypatch,
-        states=[{"token": 58, "onSignIn": False, "sso": True,
-                 "source": "page-/api/v1/auth/anonymousLogin"}],
+        states=[dict(SIGNED_IN)],
         summary={"ok": True, "source": "page-/api/v1/auth/anonymousLogin",
                  "tokenLen": 58, "sso": True, "jarSize": 2},
         payload=payload,
         jar={"at": "httponly-token", "lithiumSSO%3Apandora.prod": "sso-value"},
+        verify=12,
     )
     stored: list = []
 
@@ -169,12 +206,13 @@ def test_connect_happy_path(monkeypatch):
                        "cookies": dict(cookies or {})})
 
     result = bc.connect(wait=60, email="me@example.com", store=_store,
-                        _cdp_factory=factory)
+                        _cdp_factory=factory, _verify=verify)
 
     assert result.ok and result.reason == ""
     assert result.source == "page-/api/v1/auth/anonymousLogin"
     assert result.token_len == 58
     assert result.sso is True
+    assert result.stations == 12
     # jar merged document.cookie + CDP Storage cookies (HttpOnly included);
     # the percent-encoded CDP spelling folds onto the decoded SSO name
     assert result.jar_size == 3
@@ -182,9 +220,33 @@ def test_connect_happy_path(monkeypatch):
                        "username": "me@example.com",
                        "cookies": {SSO: "sso-value", "csrftoken": "csrf123",
                                    "at": "httponly-token"}}]
+    # the verifier saw exactly the harvested token and jar
+    assert fakes["verify_calls"][0][0] == TOKEN
+    assert fakes["verify_calls"][0][2][SSO] == "sso-value"
     cdp = fakes["cdp"]
     assert cdp.instrumented and cdp.navigations == 1 and cdp.closed
     assert fakes["killed"] and fakes["killed"][0].pid == 4242
+
+
+def test_connect_refuses_anonymous_session(monkeypatch):
+    """The live failure: an unsigned profile yields a working anonymous
+    listener. It must never be stored over the real session."""
+    payload = {"auth_token": TOKEN, "csrf_token": "", "cookies": {SSO: "v"}}
+    fakes, factory, verify = _wire(
+        monkeypatch,
+        states=[dict(ANON)] * 40,      # never becomes signed in
+        summary={"ok": True, "source": "page-/api/v1/auth/anonymousLogin",
+                 "tokenLen": 58, "sso": True, "jarSize": 1},
+        payload=payload, verify=0,
+    )
+    stored: list = []
+    lines: list[str] = []
+    result = bc.connect(wait=20, store=lambda *a, **k: stored.append(a),
+                        _cdp_factory=factory, _verify=verify, log=lines.append)
+    assert not result.ok and result.reason == "anonymous_session"
+    assert stored == [], "an anonymous listener must not be stored"
+    assert any("not signed in" in line for line in lines)
+    assert fakes["killed"], "the browser is still torn down"
 
 
 def test_connect_retries_when_page_lands_on_signin(monkeypatch):
@@ -193,13 +255,14 @@ def test_connect_retries_when_page_lands_on_signin(monkeypatch):
         {"token": 0, "onSignIn": True, "sso": True},   # SSO present, sign-in route
         {"token": 0, "onSignIn": True, "sso": True},   # retry #1
         {"token": 0, "onSignIn": True, "sso": True},   # retry #2
-        {"token": 58, "onSignIn": False, "sso": True, "source": "page-x"},  # recovered
+        dict(SIGNED_IN),                               # recovered
     ]
-    fakes, factory = _wire(monkeypatch, states=states,
-                           summary={"ok": True, "source": "page-x", "tokenLen": 58,
-                                    "sso": True, "jarSize": 1},
-                           payload=payload)
-    result = bc.connect(wait=60, store=lambda *a, **k: None, _cdp_factory=factory)
+    fakes, factory, verify = _wire(monkeypatch, states=states,
+                                   summary={"ok": True, "source": "page-x",
+                                            "tokenLen": 58, "sso": True, "jarSize": 1},
+                                   payload=payload, verify=12)
+    result = bc.connect(wait=60, store=lambda *a, **k: None,
+                        _cdp_factory=factory, _verify=verify)
     assert result.ok
     # initial navigation + two retries
     assert fakes["cdp"].navigations == 3
@@ -210,38 +273,59 @@ def test_connect_prompts_for_signin_without_sso_cookie(monkeypatch):
     states = [
         # no saved session for long enough that the prompt fires (>= PROMPT_AFTER)
         *[{"token": 0, "onSignIn": True, "sso": False}] * 8,
-        {"token": 58, "onSignIn": False, "sso": True, "source": "page-login"},
+        dict(SIGNED_IN),
     ]
     lines: list[str] = []
-    _, factory = _wire(monkeypatch, states=states,
-                       summary={"ok": True, "source": "page-login", "tokenLen": 58,
-                                "sso": True, "jarSize": 1},
-                       payload=payload)
+    fakes, factory, verify = _wire(monkeypatch, states=states,
+                                   summary={"ok": True, "source": "page-login",
+                                            "tokenLen": 58, "sso": True, "jarSize": 1},
+                                   payload=payload, verify=7)
     result = bc.connect(wait=60, store=lambda *a, **k: None,
-                        _cdp_factory=factory, log=lines.append)
+                        _cdp_factory=factory, _verify=verify, log=lines.append)
     assert result.ok
-    assert any("Sign in in the window" in line for line in lines)
+    assert any("Sign in with your Pandora account" in line for line in lines)
+    # the prompt points the window at the sign-in form
+    assert fakes["cdp"].navigations >= 2
 
 
 def test_connect_timeout_still_cleans_up(monkeypatch):
-    states = [{"token": 0, "onSignIn": False, "sso": True}]
-    fakes, factory = _wire(monkeypatch, states=states,
-                           summary={"ok": False, "source": ""},
-                           payload={})
-    result = bc.connect(wait=20, store=lambda *a, **k: None, _cdp_factory=factory)
-    assert not result.ok and result.reason == "no_token"
+    # A stale SSO cookie renders the normal home page: no token, no stations.
+    # The prompt fires, sign-in never completes, and the window is still torn down.
+    states = [{"token": 0, "onSignIn": False, "sso": True, "stations": -1}]
+    fakes, factory, verify = _wire(monkeypatch, states=states,
+                                   summary={"ok": False, "source": ""},
+                                   payload={}, verify=None)
+    result = bc.connect(wait=20, store=lambda *a, **k: None,
+                        _cdp_factory=factory, _verify=verify)
+    assert not result.ok and result.reason == "signin_incomplete"
     assert fakes["cdp"].closed
     assert fakes["killed"]
 
 
 def test_connect_signin_incomplete_reason(monkeypatch):
     states = [{"token": 0, "onSignIn": True, "sso": False}]
-    fakes, factory = _wire(monkeypatch, states=states,
-                           summary={"ok": False, "source": ""},
-                           payload={})
-    result = bc.connect(wait=20, store=lambda *a, **k: None, _cdp_factory=factory)
+    fakes, factory, verify = _wire(monkeypatch, states=states,
+                                   summary={"ok": False, "source": ""},
+                                   payload={}, verify=None)
+    result = bc.connect(wait=20, store=lambda *a, **k: None,
+                        _cdp_factory=factory, _verify=verify)
     assert not result.ok and result.reason == "signin_incomplete"
     assert fakes["killed"]
+
+
+def test_connect_stores_when_verification_is_unavailable(monkeypatch):
+    payload = {"auth_token": TOKEN, "csrf_token": "", "cookies": {SSO: "v"}}
+    _, factory, verify = _wire(monkeypatch, states=[dict(SIGNED_IN)],
+                               summary={"ok": True, "source": "s", "tokenLen": 58,
+                                        "sso": True, "jarSize": 1},
+                               payload=payload, verify=None)
+    stored: list = []
+    lines: list[str] = []
+    result = bc.connect(wait=60, store=lambda *a, **k: stored.append(a),
+                        _cdp_factory=factory, _verify=verify, log=lines.append)
+    assert result.ok and result.stations == -1
+    assert stored, "an unverifiable session is still stored"
+    assert any("could not confirm" in line for line in lines)
 
 
 def test_connect_locked_profile_never_launches(monkeypatch):
@@ -267,13 +351,12 @@ def test_connect_missing_chrome(monkeypatch):
 
 def test_connect_keep_open_skips_teardown(monkeypatch):
     payload = {"auth_token": TOKEN, "csrf_token": "", "cookies": {SSO: "v"}}
-    fakes, factory = _wire(monkeypatch,
-                           states=[{"token": 58, "onSignIn": False, "sso": True}],
-                           summary={"ok": True, "source": "s", "tokenLen": 58,
-                                    "sso": True, "jarSize": 1},
-                           payload=payload)
+    fakes, factory, verify = _wire(monkeypatch, states=[dict(SIGNED_IN)],
+                                   summary={"ok": True, "source": "s", "tokenLen": 58,
+                                            "sso": True, "jarSize": 1},
+                                   payload=payload, verify=5)
     result = bc.connect(wait=60, store=lambda *a, **k: None, keep_open=True,
-                        _cdp_factory=factory)
+                        _cdp_factory=factory, _verify=verify)
     assert result.ok
     assert not fakes["cdp"].closed
     assert fakes["killed"] == []
