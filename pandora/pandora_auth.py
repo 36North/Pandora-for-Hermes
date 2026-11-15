@@ -14,15 +14,17 @@ DEAD (always returns ``200 {}`` with no session) — do not use it.
 
 The API token is short-lived (Pandora's ``inactivityTimeout`` is 14400 s =
 4 h of idle), so the plugin keeps the account's email/password and re-logs
-in transparently whenever a 401 hits: ``relogin()`` resolves the
-credentials through Hermes's secret scope. ``hermes pandora login`` stores
-the password in the **OS keychain** — Windows Credential Manager, macOS
+in transparently whenever a 401 hits: ``relogin()`` resolves the password
+from the OS keychain entry (or, for an explicit ``--save-to env`` install,
+through Hermes's secret scope). ``hermes pandora login`` stores the
+password in the **OS keychain** — Windows Credential Manager, macOS
 Keychain, or a Linux Secret Service (entry ``Hermes pandora`` / account
 email, shared by every profile of the OS user) — via the ``keyring``
-package that ships with the plugin; when the keychain is unreachable it
-falls back to the active profile's ``.env`` (or the managed env layer for
-all-profiles use). ``--save-to`` picks the target: ``auto`` (default:
-keychain, else ``.env``), ``keychain`` or ``env``. The password lives in
+package that ships with the plugin. There is **no silent plaintext
+fallback**: when the keychain is unreachable, ``--save-to auto`` refuses to
+store the password at all (the session still works until the token lapses).
+``--save-to`` picks the target: ``auto`` (default: keychain, else refuse),
+``keychain`` or ``env`` (explicit plaintext opt-in). The password lives in
 exactly one place: a successful keychain write removes the ``.env`` lines.
 
 PerimeterX: Pandora fronts ``/api/v1/auth/login`` with PerimeterX bot

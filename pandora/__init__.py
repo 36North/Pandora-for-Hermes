@@ -2,7 +2,7 @@
 
 Standalone plugin (toolset ``pandora``): local playback through mpv, search,
 stations, feedback and collections over Pandora's GraphQL API, plus
-``hermes pandora login|status|logout``.
+``hermes pandora login|capture|import-session|status|logout|setup``.
 
 Registration goes only through the public plugin API: ``ctx.register_tool``
 (via ``register_tools``) and ``ctx.register_cli_command``.
@@ -86,7 +86,10 @@ def _register_keychain_source(ctx) -> None:
     the registered source feeds the per-profile secret scope, so ``relogin``
     and ``status`` resolve ``PANDORA_PASSWORD`` the same way for keychain and
     ``.env`` installs — and a capture-only install simply yields nothing.
-    Guarded: hosts that predate the seam keep the ``.env`` fallback.
+    Hermes only pulls plugin sources for profiles whose config declares a
+    ``secrets:`` block, so on a zero-config profile ``pandora_auth`` reads
+    the same keychain entry directly. Guarded: hosts that predate the seam
+    skip registration and rely on that direct read.
     """
     register_secret_source = getattr(ctx, "register_secret_source", None)
     if register_secret_source is None:
@@ -97,7 +100,8 @@ def _register_keychain_source(ctx) -> None:
         register_secret_source(PandoraKeychainSource())
     except Exception:
         # Duplicate registration on a rescan, or a broken keyring stack: the
-        # password path degrades to .env, never to a failed plugin load.
+        # password path degrades to the direct keychain read (or an explicit
+        # .env install), never to a failed plugin load.
         logger.debug("keychain secret source not registered", exc_info=True)
 
 

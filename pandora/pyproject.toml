@@ -12,6 +12,8 @@ requires-python = ">=3.12"
 # keyring backs `pandora login`'s default credential store: Windows
 # Credential Manager on Windows (pulls in pywin32-ctypes), the macOS Keychain
 # natively, and a Linux Secret Service where present — no separate user
-# install. On machines where no OS backend works, login falls back to the
-# profile .env file (pandora_keychain.available() names the backend).
+# install. On machines where no OS backend works, `--save-to auto` refuses
+# to store the password (no silent plaintext fallback); only an explicit
+# `--save-to env` writes the profile .env file. pandora_keychain.available()
+# names the backend.
 dependencies = ["pychromecast>=14,<15", "websockets>=13", "keyring>=25"]

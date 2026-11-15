@@ -1,4 +1,4 @@
-"""OS-keychain password storage for the Pandora login fallback.
+"""OS-keychain password storage for the Pandora login.
 
 ``hermes pandora login`` (default ``--save-to auto``) stores the password in
 the OS credential store — Windows Credential Manager, macOS Keychain, or a
@@ -10,8 +10,10 @@ Linux Secret Service — via the optional ``keyring`` package, under one entry:
 The entry is shared by all profiles of the same OS user (the keychain is
 per-OS-user), so one login covers every profile, exactly like the managed
 env layer did. When the keychain is unreachable (no ``keyring`` extra,
-headless box, plaintext keyring backend) the caller falls back to the
-profile ``.env`` file — see :func:`pandora_auth.save_credentials`.
+headless box, plaintext keyring backend) ``--save-to auto`` refuses to
+store the password rather than writing plaintext; only an explicit
+``--save-to env`` targets the profile ``.env`` file — see
+:func:`pandora_auth.save_credentials`.
 
 Reads happen in two ways: the registered secret source
 (:mod:`pandora.pandora_keychain_source`) feeds the per-profile secret scope,

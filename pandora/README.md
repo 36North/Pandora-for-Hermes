@@ -45,7 +45,7 @@ Install **Pandora** from **Capabilities → Plugins** in Hermes Desktop. The app
 
 ```bash
 hermes -p <profile> pandora setup     # optional: pre-fetch the SHA-256-verified mpv build (shared across profiles)
-hermes -p <profile> pandora login     # sign in — the password is stored in the OS keychain (Windows Credential Manager), or the profile .env if that is not available
+hermes -p <profile> pandora login     # sign in — the password goes to the OS keychain (Windows Credential Manager); nothing is written to .env
 ```
 
 ### 2. CLI only
@@ -483,13 +483,17 @@ without it the gateway's file logging can go quiet. The plugin writes
 
 ## Security and privacy
 
-- Credentials live only on your machine and flow only through Hermes's secret
-  scope: the session token in the profile's `auth.json`, and — when you keep
-  them in a file — `PANDORA_EMAIL`/`PANDORA_PASSWORD` in the profile's `.env`
-  (or an external secret source you configure). By default `hermes pandora
-  login` never writes the password to a file: it stores it in the OS keychain
+- Credentials live only on your machine. By default `hermes pandora login`
+  never writes the password to a file: it stores it in the OS keychain
   (Windows Credential Manager, entry `Hermes pandora` / your account email),
-  which Windows encrypts with your own login. There is no silent plaintext
+  which Windows encrypts with your own login, and reads it back from that
+  same entry — through the Hermes secret source the plugin registers, and
+  directly when the profile has no `secrets:` block configured (Hermes only
+  pulls plugin secret sources for profiles that declare one). The session
+  token lives in the profile's `auth.json`; `PANDORA_EMAIL`/`PANDORA_PASSWORD`
+  are still honoured as optional env vars from the profile's `.env` or an
+  external secret source, resolved via `agent.secret_scope.get_secret`.
+  There is no silent plaintext
   fallback: when the keychain is unreachable the default `--save-to auto`
   refuses to store the password at all (the session still works until the
   token lapses); only the explicit `pandora login --save-to env` opts into

@@ -1,9 +1,13 @@
 # Publishing to the Hermes plugin store
 
-The plugin is **not in the store** — it is a local folder under
-`$HERMES_HOME/plugins/pandora` (and `profiles/rob/plugins/pandora`). The store
-lists entries from `plugin-catalog/*.yaml` in the Hermes repository; each entry
-points at a **public GitHub repo pinned to a commit**, not at a local folder.
+The repo **is published**: <https://github.com/36North/Pandora-for-Hermes>,
+branch `main`, remote and local in sync. The plugin is **not yet in the store** —
+the store lists entries from `plugin-catalog/*.yaml` in the Hermes repository,
+and each entry points at a **public GitHub repo pinned to a commit**, not at a
+local folder or at a moving branch.
+
+What is left is the catalog PR (steps below). Everything the entry needs —
+artwork, licence, description, disclosures — is in this file.
 
 ## What is already done
 
@@ -12,20 +16,26 @@ points at a **public GitHub repo pinned to a commit**, not at a local folder.
 - `assets/card.jpg` — 1200×600 (2:1) catalog card image, the entry's `image:`
 - `LICENSE` — MIT (also `license: MIT` in `pandora/plugin.yaml`; the catalog
   schema itself has no license field)
-- Store-facing description (below)
-- Catalog entry template (below)
+- Store-facing description and catalog entry template (below)
+- README carries the Terms-of-Use and trademark disclosures (catalog rule 13)
+- No executables, archives or bytecode are committed (catalog rule 17);
+  `.gitignore` covers `.env`, `auth.json`, `vendor/`, `*.exe`, `*.dll`, `*.zip`,
+  `backups/`
 
 ## What only you can do
 
-1. **Publish the repo.** `~/pandora-plugin` is not a git repository and has no
-   remote. Create a public repo (e.g. `hermes-pandora`) and push the `pandora/`
-   tree plus `assets/`, `pyproject.toml`, `README.md` and `STORE.md`.
-   Do **not** commit `.env`, `auth.json`, `bin/mpv.exe` (122 MB; point at the
-   upstream build in the README) or `backups/`.
-2. **Pin a commit.** `git rev-parse HEAD` → the 40-hex `sha` below.
-3. **Add the catalog entry.** In the Hermes repo, copy the YAML below to
-   `plugin-catalog/pandora.yaml`, replace `<owner>` and `<sha>`, and open a PR.
-   A maintainer reviews it (tier, description accuracy, disclosures).
+1. **Pin the final commit.** Make the last docs/code commit, push it, then
+   `git rev-parse HEAD` → the 40-hex `sha` below. The pin must be the commit you
+   want reviewed; a later push does not update a listed entry.
+2. **Add the catalog entry.** In the Hermes repo, copy the YAML below to
+   `plugin-catalog/pandora.yaml`, replace `<sha>`, and open a PR. A maintainer
+   reviews it (tier, description accuracy, disclosures).
+3. **Decide the two open review items** (rule 8 fallback, rule 11 keychain read —
+   see "Disclosures to keep accurate"). Neither fails the automated gate; both
+   are things a human reviewer reads.
+
+Do **not** commit `.env`, `auth.json`, `bin/mpv.exe` (~122 MB; the plugin
+downloads it) or `backups/`.
 4. **Screenshot (optional but recommended).** Add `assets/menu.png` — a shot of
    the open menu with stations visible — and list it under `screenshots`.
    URLs must be on a GitHub host (`raw.githubusercontent.com` is accepted).
@@ -36,22 +46,33 @@ points at a **public GitHub repo pinned to a commit**, not at a local folder.
 name: pandora
 repo: https://github.com/36North/Pandora-for-Hermes
 subdir: pandora
-sha: <40-hex-commit — the pushed commit>
+sha: <40-hex-commit — the pushed commit you want reviewed>
 description: >-
   Unofficial Pandora (pandora.com) client for Hermes: play your stations on this PC or cast
-  to networked speakers, see the Now Playing artist and song in the desktop status bar. 
+  to networked speakers, see the Now Playing artist and song in the desktop status bar.
   Left-click the chip for search, play/pause, skips, thumbs, volume, recent stations and
-  output. Search for an artist or song to start a station (on-demand playback depends on Pandora plan). 
-  Additionally, albums and playlists appear only when the account's plan
-  allows them. Also usable headless: the seven agent tools work from the CLI
-  with no desktop app. Local playback uses mpv, which is not bundled: `hermes
-  pandora setup` downloads a verified portable build, or the plugin fetches it on
-  first playback.
+  output. Search for an artist or song to start a station (on-demand playback depends on the
+  Pandora plan); albums and playlists appear only when the account's plan allows them. Also
+  usable headless: the seven agent tools work from the CLI with no desktop app. Local playback
+  uses mpv, which is not bundled: `hermes pandora setup` downloads a SHA-256-verified official
+  portable build, or the plugin fetches it on first playback. Disclosure - sign-in uses your
+  own Pandora account email + password (`hermes pandora login`); the password is stored in the
+  OS keychain (Windows Credential Manager on Windows, entry "Hermes pandora" / your account
+  email, shared by every Hermes profile of that OS user) and read back from that same entry,
+  both through a plugin-registered Hermes secret source and directly. No plaintext password is
+  written unless you explicitly pass `--save-to env`. The session token and cookie jar live in
+  the active profile's auth.json under providers.pandora. Credentials are sent only to
+  pandora.com. Disclosure - this plugin uses automated access to pandora.com that may violate
+  Pandora's Terms of Use; use is at your own account risk. Unofficial and unaffiliated; no
+  Pandora logo or artwork is bundled. Windows only (exercised end to end).
 maintainer: 36North
 tier: community
-category: tools
+# `desktop` matches the closest listed precedent (spotify-desktop). `tools` is
+# also defensible — the plugin ships seven agent tools as well as the chip.
+category: desktop
+requires_hermes: ">=0.21.6"
 docs_url: https://github.com/36North/Pandora-for-Hermes#readme
-version: "0.3.0"
+version: "0.5.2"
 title: Pandora for Hermes
 image: https://raw.githubusercontent.com/36North/Pandora-for-Hermes/<sha>/assets/card.jpg
 screenshots: []
@@ -69,42 +90,74 @@ capabilities:
     - pandora_devices
   provides_hooks: []
   provides_middleware: []
-  requires_env:
-    - PANDORA_EMAIL
-    - PANDORA_PASSWORD
-    - PANDORA_API_BASE_URL
-    - PANDORA_MPV_PATH
-    - PANDORA_MPV_URL
-    - PANDORA_MPV_SHA256
-    - PANDORA_MPV_AUTO_DOWNLOAD
+  # Empty on purpose: plugin.yaml declares NO requires_env. All seven PANDORA_*
+  # variables are `optional_env` (the plugin works with none of them set), so
+  # listing them here would misdeclare the plugin's requirements (rule 6).
+  requires_env: []
 ```
 
 ## Disclosures to keep accurate
 
-- **Terms of Use:** this plugin uses automated access to pandora.com that may
-  violate Pandora's Terms of Use; use is at the user's own account risk. Put that
-  sentence verbatim in the PR description as well as the README.
+- **Terms of Use:** this plugin uses automated access to pandora.com (the web
+  player's own endpoints) that may violate Pandora's Terms of Use; use is at the
+  user's own account risk. Pandora's Terms restrict access to its official
+  applications and may permit account termination for third-party clients. Put
+  that sentence verbatim in the PR description as well as the README (rule 13).
+  Unofficial and unaffiliated.
 - **Trademarks:** PANDORA and related marks are trademarks or registered
   trademarks of Pandora Media, LLC. This plugin is independent and uses the name
   only to describe what it interoperates with; no Pandora logo or artwork is
   bundled.
-- **Credentials:** the plugin logs into the user's own Pandora account with
-  email + password (`hermes pandora login`). Credentials flow only through
-  Hermes's secret scope: `pandora login` writes `PANDORA_EMAIL`/`PANDORA_PASSWORD`
-  into the ACTIVE profile's `.env` (or the user's external secret source), and
-  the code reads them via `agent.secret_scope.get_secret`. The session token
-  plus the PerimeterX cookie jar live in the active profile's `auth.json`
-  (`providers.pandora`, same convention as the official Spotify plugin). For
-  all-profiles use, the two values can be placed in the managed env layer
-  (`$HERMES_MANAGED_DIR/.env`) instead. The plugin keeps no credential store of
-  its own and never reads another profile's files. No credentials are sent
-  anywhere except pandora.com.
-- **Terms of Service:** the plugin uses automated access to pandora.com (the web
-  player's own endpoints) with the user's own account. Pandora's Terms of Use
-  restrict access to its official applications and may permit account
-  termination for third-party clients — disclose this plainly in the README and
-  the catalog PR (rule 13), and use at your own account risk. Unofficial and
-  unaffiliated.
+- **Credentials (current behaviour, v0.5.x).** `hermes pandora login` signs in
+  with the user's own Pandora account email + password and stores the password in
+  the **OS keychain** — Windows Credential Manager on Windows (backend
+  `WinVaultKeyring`), macOS Keychain, or a Linux Secret Service — under service
+  `Hermes pandora`, account = the login email. The entry is per-OS-user, so one
+  login covers every Hermes profile of that user. **There is no silent plaintext
+  fallback:** if the keychain is unreachable, `--save-to auto` (the default)
+  refuses to store the password at all — the sign-in still works until the token
+  lapses. A plaintext `.env` copy appears only on the explicit
+  `pandora login --save-to env` opt-in, which prints a PLAINTEXT warning. A
+  successful keychain write removes any existing `.env` credential lines, so the
+  password lives in exactly one place. `PANDORA_EMAIL`/`PANDORA_PASSWORD` remain
+  supported as `optional_env` for users who keep them in a file or an external
+  secret source; those resolve through `agent.secret_scope.get_secret`. The
+  session token plus the PerimeterX cookie jar live in the active profile's
+  `auth.json` (`providers.pandora`, the same convention as the official Spotify
+  plugin) and never include the password. `hermes pandora status` reports
+  `Creds: keychain` or `Creds: env`. `hermes pandora logout` removes the session,
+  the keychain entry and any stored `.env` lines. No credentials are sent anywhere
+  except pandora.com.
+- **Catalog rule 11 (credential stores) — read this before the PR.** The plugin
+  owns one keychain entry: the one it wrote at login. It reads that entry back in
+  two ways: (a) `PandoraKeychainSource`, registered through the public
+  `ctx.register_secret_source` seam, and (b) a direct read of the same entry in
+  `pandora_auth._keychain_password`, used when the secret scope has no value.
+  Path (b) is the one that actually resolves the password on a stock install.
+  The registry is not the problem: `registry.apply_all({}, home, environ=env)`
+  does pull this always-enabled source and delivers `PANDORA_PASSWORD` with
+  provenance `pandora_keychain`. The gate is one level up, in the two entry
+  points Hermes calls at startup — `env_loader._apply_external_secret_sources`
+  (`if not cfg: ... return`, line 937) and
+  `env_loader._hydrate_profile_secret_sources` (`if not cfg: return {}`,
+  line 208). Both read `_load_secrets_config(home)`, i.e. only the `secrets:`
+  section of the profile's `config.yaml`, and bail out when it is empty; the
+  startup path additionally requires an explicit `enabled: true` entry
+  (line 944). Verified on this machine: the profile's `secrets:` section is
+  `{}`, `hydrate_profile_secret_sources(home)` returns `{}`, so the scope never
+  receives `PANDORA_PASSWORD` — while `apply_all`, reached directly, delivers
+  it. Two ways to handle this — the project has already chosen option 2
+  (PLAN.md: a store plugin must work with zero user config, so the direct read
+  is the supported path, not a workaround):
+  1. Have the plugin ensure a `secrets: {pandora_keychain: {enabled: true}}`
+     entry through the public config API at registration, so the sanctioned
+     seam is the live path and the direct read becomes a genuine fallback.
+  2. Keep the direct read and disclose it plainly in the catalog description
+     (the template above does). Precedent: the listed community plugins
+     `hermes-wincred` and `hermes-dpapi-secrets` read Windows Credential Manager
+     / DPAPI directly and are admitted with an explicit disclosure.
+  Either way, do not claim "credentials flow only through Hermes's secret scope"
+  while path (b) is load-bearing.
 - **Platforms:** only Windows has been exercised end to end. The player uses
   mpv (all platforms) and a Windows Job Object to kill mpv with Hermes (a
   no-op elsewhere), so list `windows` until macOS/Linux are tested.
@@ -114,25 +167,28 @@ capabilities:
   "not available in this profile" note. The desktop half is app-level (one copy in
   `desktop-plugins/pandora/`). A store install lands in the active profile
   automatically; a CLI install goes to the launch profile unless `-p` is used.
-- **Catalog rule 8:** `desktop/plugin.js` retries `window.hermesDesktop.api` when
-  `ctx.rest` returns 404. `plugins validate` flags that fallback as a "raw bridge"
-  under the SDK-surface-only rule; if a reviewer objects, delete `rest()`'s
-  fallback and use `ctx.rest` alone.
-- **Profile model:** credentials resolve per profile through Hermes's secret
-  scope (`.env`, external secret source, or the managed env layer). Session
-  state lives in each profile's `auth.json` and self-heals via automatic
-  re-login — with the managed env set once, there is no per-profile login. The
-  mpv binary remains shared in the launch home's plugin-data.
-- **Catalog rule 9 (private core imports):** the session state is persisted in
+  The keychain entry is per-OS-user, so it is shared across profiles; the session
+  in `auth.json` is per profile and self-heals via automatic re-login. The mpv
+  binary stays shared in the launch home's plugin-data.
+- **Catalog rule 8 (desktop SDK surface).** `desktop/plugin.js` still retries
+  `window.hermesDesktop.api` when `ctx.rest` fails, and `plugins validate` flags
+  that as a raw bridge (warning, not a failure). Recommended: delete `rest()`'s
+  fallback and use `ctx.rest` alone — a 404 there is a profile/enablement problem,
+  not a transport one, and the fallback masks it. Trade-off: the fallback exists
+  for older hosts, so removing it raises the effective minimum Hermes version;
+  if you keep it, disclose it in the PR.
+- **Catalog rule 9 (private core imports).** Session state is persisted in
   `auth.json` under `providers.pandora` via `hermes_cli.auth` (the same
-  provider-state convention the official Spotify plugin uses; there is no
-  public plugin API for a third-party session token, and rule 11 forbids a
-  plugin-owned credential store). `plugins validate` flags the `hermes_cli.auth`
-  imports; disclose them in the PR. Read/clear go through the public helpers
-  (`get_provider_auth_state`, `clear_provider_auth`); the one write seam is
+  provider-state convention the official Spotify plugin uses; there is no public
+  plugin API for a third-party session token). `plugins validate` flags seven
+  imports: `hermes_cli.auth.get_provider_auth_state`,
+  `hermes_cli.auth._provider_state_transaction`,
+  `hermes_cli.auth._save_provider_state_to_source`,
+  `hermes_cli.auth.clear_provider_auth`, and `agent.vault_keychain`'s
+  `KeychainUnavailable`, `backend_label`, `os_keyring`. Disclose them in the PR.
+  Read/clear go through the public helpers; the one write seam is
   `_provider_state_transaction` + `_save_provider_state_to_source`, which writes
-  back to the store the state was read from and never touches
-  `active_provider`.
+  back to the store the state was read from and never touches `active_provider`.
 - **mpv is not bundled (catalog rule 17).** The package carries no executables;
   `hermes pandora setup` (or the automatic first-play fetch) downloads the
   **official upstream build** — `mpv-player/mpv` release `v0.42.0`, asset
@@ -145,7 +201,39 @@ capabilities:
   testing while the API asset route served the file. mpv is GPLv2+ and the
   upstream zip ships no licence text, so `LICENSE-GPL-2.0.txt` and
   `NOTICE-third-party.txt` from `pandora/bin/` are copied beside the binary.
-  Upstream mpv publishes Windows builds only as `libmpv` plus the CLI zip used
-  here; there is no separate official installer.
+  Extraction flattens archive entries to their basename, so there is no
+  path-traversal ("zip-slip") write. This is a runtime component fetch into
+  plugin-data, not a plugin self-updater (rule 3): no plugin file is rewritten.
+  Two hardening notes, neither a gate failure: `_expected_sha` prefers a remote
+  `.sha256` sidecar over the in-code pin even for the default URL, and a custom
+  `PANDORA_MPV_URL` with no published checksum is extracted after logging its
+  hash rather than verifying it.
 - **Still shipping the old `bin/mpv.exe`?** Don't: the install scanner flags
   bundled executables as HIGH and blocks community installs without `--force`.
+
+## Verification run (2026-11-15, Hermes v0.23.1, Windows 11)
+
+Commands actually executed against this tree, with their results:
+
+| Check | Command | Result |
+|---|---|---|
+| Admission gate (plain) | `hermes plugins validate pandora` | exit 0, "Validation passed"; security scan **safe**; no core override; declared tools/hooks/middleware match registrations; 2 warnings (rules 9 and 8) |
+| Admission gate (CI-exact) | `hermes plugins validate --install-deps pandora` | exit 0, same 2 warnings — this is what `plugin-catalog-ci.yml` runs |
+| Payload scan (rule 17) | `python3 scripts/scan_plugin_payloads.py pandora` | exit 0, empty output — no unscannable payload |
+| Catalog entry schema | `python3 scripts/validate_plugin_catalog.py <entry>.yaml` | "OK: 1 file(s) valid" |
+| Test suite | `uv run --python 3.14 --with pytest --no-project python -m pytest tests -q -p no:cacheprovider` with the plugin env's site-packages on `PYTHONPATH` | exit 0 — **132 passed, 1 warning in 0.82s** |
+| Live credential location | `hermes -p tinker pandora status` | exit 0 — `Pandora: signed in`, `Auth: password`, `Renew: saved credentials`, `Creds: keychain`, `Player: idle` |
+| Keychain backend / entry | `keyring.get_keyring()`, `pandora_keychain.fetch_password(<account>)`, `pandora_auth.credential_source()` | `WinVaultKeyring`; entry present, length 9 (value never printed); label `Hermes pandora / <account>`; `credential_source() == "keychain"` |
+| Plaintext sweep | regex `^PANDORA_PASSWORD=\S` over the 9 live `.env` layers (launch home, managed, 7 profiles) | 0 hits; `auth.json` `providers.pandora` keys are `auth_token, auth_type, base_url, cookies, csrf_token, device_uuid, last_login, obtained_at, username` — no password |
+| Secret-source gate | `registry.apply_all({}, home, environ=env)` vs `env_loader.hydrate_profile_secret_sources(home)` | `apply_all` delivers `PANDORA_PASSWORD` (provenance `pandora_keychain`); hydration returns `{}` because the profile's `secrets:` config is `{}` |
+| Stale plaintext backups | scan `.env.bak*` under the launch home and every profile for a `PANDORA_PASSWORD=` line | 5 backups still contain one (outside the repo; see the review report) |
+
+Interpreter note: `python3` on PATH here is 3.13.14, while the plugin
+environment is 3.14.9 and its `pydantic_core` binary is
+`_pydantic_core.cp314-win_amd64.pyd`. Running `python3 -m pytest tests` against
+that environment gives 9 spurious failures (4 in `test_dashboard_shutdown.py`,
+5 in `test_stations.py`), all the same
+`ImportError: cannot import name 'ArgsKwargs' from 'pydantic_core._pydantic_core'
+(unknown location)` — 123 passed, 9 failed. On the matching interpreter
+(`uv run --python 3.14`) the same suite is 132 passed. Match the interpreter to
+the environment's ABI tag before trusting a red suite.
