@@ -222,6 +222,12 @@ def argparse_suppress() -> str:
 
 # ── commands ────────────────────────────────────────────────────────────────
 
+# The hint names the flag, not a resolved profile: this is a public plugin, so
+# the reader's profile is not the one that built the message (and every machine
+# names its profiles differently). Same `<profile>` form the README uses.
+_TOOLS_ENABLE_HINT = "hermes -p <profile> tools enable pandora"
+
+
 def cmd_login(args) -> int:
     saved_email = pandora_auth._secret("PANDORA_EMAIL")
     saved_password = pandora_auth._secret("PANDORA_PASSWORD")
@@ -291,7 +297,7 @@ def cmd_login(args) -> int:
     _verify_session()
 
     print(f"  Session stored in auth.json under providers.{pandora_auth.PROVIDER}")
-    print("  Enable the toolset once: hermes tools enable pandora")
+    print("  Enable the toolset once: " + _TOOLS_ENABLE_HINT)
     return 0
 
 
@@ -366,7 +372,7 @@ def cmd_capture(args) -> int:
 
     print(f"\nSession received and stored (user: {username or 'unknown'}).")
     _verify_session()
-    print("  Enable the toolset once: hermes tools enable pandora")
+    print("  Enable the toolset once: " + _TOOLS_ENABLE_HINT)
     return 0
 
 
@@ -396,7 +402,7 @@ def cmd_import_session(args) -> int:
         return 1
     print(f"Session imported (user: {username or 'unknown'}).")
     _verify_session()
-    print("  Enable the toolset once: hermes tools enable pandora")
+    print("  Enable the toolset once: " + _TOOLS_ENABLE_HINT)
     return 0
 
 

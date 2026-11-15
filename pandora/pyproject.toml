@@ -1,6 +1,6 @@
 [project]
 name = "hermes-pandora"
-version = "0.5.1"
+version = "0.5.2"
 description = "Pandora music control for Hermes Agent: playback, search, stations, feedback, collections and Cast output."
 authors = [{ name = "Daniel Bow" }]
 license = { text = "MIT" }

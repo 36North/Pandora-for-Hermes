@@ -1,7 +1,7 @@
 name: pandora
 label: Pandora
 kind: standalone
-version: 0.5.1
+version: 0.5.2
 author: Daniel Bow
 license: MIT
 description: >
