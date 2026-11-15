@@ -1,7 +1,7 @@
 name: pandora
 label: Pandora
 kind: standalone
-version: 0.4.0
+version: 0.5.0
 author: Daniel Bow
 license: MIT
 description: >
@@ -27,11 +27,11 @@ provides_tools:
 provides_hooks: []
 optional_env:
   - name: PANDORA_EMAIL
-    description: "Pandora account email — only needed for the `hermes pandora login` fallback (`pandora connect` needs no credentials and stores none)"
+    description: "Pandora account email — used by `hermes pandora login`; also names the OS keychain entry (account field) that stores the password"
     prompt: "Pandora account email"
     password: false
   - name: PANDORA_PASSWORD
-    description: "Pandora account password — fallback only: `hermes pandora connect` signs in through your browser and stores no password. If set, it lives in the active profile's secret scope (.env or your secret source)"
+    description: "Pandora account password — by default `hermes pandora login` stores it in the OS keychain (Windows Credential Manager) instead of a file; set it only if you keep it in the active profile's .env or an external secret source"
     prompt: "Pandora account password"
     password: true
   - name: PANDORA_API_BASE_URL

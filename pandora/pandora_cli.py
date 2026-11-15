@@ -1,20 +1,22 @@
-"""``hermes pandora connect|login|capture|import-session|status|logout``.
+"""``hermes pandora login|capture|import-session|status|logout|setup``.
 
-``connect`` is the recommended sign-in: it opens a windowed Chrome on a copy
-of the user's real profile, lets pandora.com sign itself in from the saved
-``lithiumSSO:pandora.prod`` cookie, reads the session out of the page over
-CDP and stores it — no password typed, stored or sent.
-
-Login is email + password against pandora.com's web login endpoint (fallback). Below the
+``login`` is the primary sign-in: email + password against pandora.com's
+web login endpoint. On success the password is stored in the OS keychain
+(Windows Credential Manager on Windows, entry ``Hermes pandora`` / account
+email — shared by every Hermes profile of the OS user) via the ``keyring``
+package, so 401s re-login transparently; when the keychain is unreachable
+it is written to the active profile's ``.env`` instead (``--save-to``
+chooses: ``auto`` (default), ``keychain``, ``env``). Below the
 email/password prompts the CLI shows a "No account? Sign up" line with a
-clickable hyperlink (OSC 8, plus the bare URL as a fallback). The browser is
-only opened when the caller asks for it (``--signup``), never on a plain login.
+clickable hyperlink (OSC 8, plus the bare URL as a fallback). The browser
+is only opened when the caller asks for it (``--signup``), never on a plain
+login.
 
 ``capture`` and ``import-session`` are the browser fallback for when
-Pandora's PerimeterX bot protection blocks headless logins (HTTP 403):
+Pandora's PerimeterX bot protection blocks scripted logins (HTTP 403):
 ``capture`` starts a loopback listener (127.0.0.1:18642) and prints a
-browser-console snippet that a signed-in pandora.com tab can run to hand the
-session token over; ``import-session`` stores the same values by hand.
+browser-console snippet that a signed-in pandora.com tab can run to hand
+the session token over; ``import-session`` stores the same values by hand.
 """
 
 from __future__ import annotations
@@ -160,19 +162,7 @@ def _run_capture_listener(port: int, inbox: "queue.Queue[dict[str, Any]]") -> No
 def setup_parser(parser) -> None:  # noqa: ANN001 - argparse subparser
     sub = parser.add_subparsers(dest="pandora_command")
 
-    connect = sub.add_parser(
-        "connect",
-        help="Sign in automatically from your browser — nothing stored (recommended)")
-    connect.add_argument("--wait", type=int, default=180,
-                         help="Seconds to wait for the browser to sign in (default 180)")
-    connect.add_argument("--email", default="",
-                         help="Account email for display (optional)")
-    connect.add_argument("--chrome", default="",
-                         help="Path to Chrome/Chromium (auto-detected)")
-    connect.add_argument("--keep-open", action="store_true",
-                         help="Leave the browser window open after capture")
-
-    login = sub.add_parser("login", help="Sign in with email + password (fallback)")
+    login = sub.add_parser("login", help="Sign in to Pandora (email + password)")
     login.add_argument("--email", default="", help="Pandora account email (prompted if omitted)")
     login.add_argument("--password", default="", help=argparse_suppress(), metavar="PASSWORD")
     login.add_argument("--no-browser", action="store_true",
@@ -205,10 +195,9 @@ def setup_parser(parser) -> None:  # noqa: ANN001 - argparse subparser
                                 help="Account email/username for display (optional)")
     import_session.add_argument("--cookie", action="append", default=[],
                                 metavar="NAME=VALUE",
-                                help="Extra cookie to store, repeatable — e.g. "
-                                     "--cookie 'lithiumSSO:pandora.prod=...'. "
-                                     "Storing that SSO cookie makes session "
-                                     "renewals passwordless.")
+                                help="Extra cookie to store, repeatable (e.g. a "
+                                     "PerimeterX/anti-bot cookie copied from "
+                                     "devtools → Network → Cookies)")
 
     status = sub.add_parser("status", help="Show Pandora login and player status")
 
@@ -303,60 +292,6 @@ def cmd_login(args) -> int:
     return 0
 
 
-def cmd_connect(args) -> int:
-    """Automatic capture: a windowed Chrome on the user's own profile signs in
-    to pandora.com by itself and the session is read out over CDP."""
-    from . import pandora_browser_connect as bc
-
-    wait = int(getattr(args, "wait", 180) or 180)
-    email = (getattr(args, "email", "") or pandora_auth._secret("PANDORA_EMAIL") or "").strip()
-
-    print("Pandora connect")
-    print("---------------")
-    print("A Chrome window will open; if your browser is already signed in to")
-    print("pandora.com the session is captured and the window closes by itself.")
-    print("Otherwise sign in once in that window — nothing credential-shaped is")
-    print("stored either way.\n")
-
-    try:
-        result = bc.connect(wait=wait, email=email,
-                            chrome_path=getattr(args, "chrome", "") or "",
-                            keep_open=bool(getattr(args, "keep_open", False)))
-    except bc.ConnectError as exc:
-        print(f"\nconnect failed: {exc}")
-        print("\nAlternatives: `hermes pandora login` (email + password), or")
-        print("`hermes pandora capture` (console snippet) if your browser can't be driven.")
-        return 1
-
-    if not result.ok:
-        if result.reason == "anonymous_session":
-            print("\nPandora only gave an anonymous session — this Chrome profile")
-            print("is not signed in to pandora.com. Sign in there once (in the")
-            print("window connect opens, or in Chrome itself) and run")
-            print("`hermes pandora connect` again.")
-        elif result.reason == "signin_incomplete":
-            print("\nNo Pandora session was captured — the sign-in in the browser")
-            print("window did not complete. Run `hermes pandora connect` again and")
-            print("finish signing in there.")
-        else:
-            print("\nNo Pandora session was found in that browser profile.")
-            print("Sign in to pandora.com in your browser once, then run connect")
-            print("again — or use `hermes pandora login`.")
-        return 1
-
-    print(f"\nSession captured from pandora.com ({result.source or 'browser'}).")
-    if result.stations > 0:
-        print(f"  Account confirmed: {result.stations} station(s) visible to this session.")
-    if result.sso:
-        print("  SSO cookie captured — renewals are now passwordless "
-              "(valid ~1 year, refreshed by use).")
-    else:
-        print("  Note: no SSO cookie in the jar — re-run connect when the token expires.")
-    _verify_session()
-    print("  Enable the toolset once: hermes tools enable pandora")
-    return 0
-
-
 def cmd_capture(args) -> int:
     port = int(getattr(args, "port", CAPTURE_PORT) or CAPTURE_PORT)
     wait_seconds = int(getattr(args, "wait", 600) or 600)
@@ -427,12 +362,6 @@ def cmd_capture(args) -> int:
         return 1
 
     print(f"\nSession received and stored (user: {username or 'unknown'}).")
-    if cookies.get(pandora_auth.SSO_COOKIE_NAME):
-        print("  SSO cookie captured — renewals are now passwordless "
-              "(valid ~1 year, refreshed by use).")
-    else:
-        print("  Note: no SSO cookie in the payload — renewals will fall back "
-              "to saved credentials.")
     _verify_session()
     print("  Enable the toolset once: hermes tools enable pandora")
     return 0
@@ -463,8 +392,6 @@ def cmd_import_session(args) -> int:
         print(f"Import failed: {exc}")
         return 1
     print(f"Session imported (user: {username or 'unknown'}).")
-    if cookies.get(pandora_auth.SSO_COOKIE_NAME):
-        print("  SSO cookie stored — renewals are now passwordless.")
     _verify_session()
     print("  Enable the toolset once: hermes tools enable pandora")
     return 0
@@ -474,17 +401,14 @@ def cmd_status(args) -> Optional[int]:
     status = pandora_auth.auth_status()
     if not status["logged_in"]:
         print("Pandora: not signed in.")
-        print("  Run `hermes pandora connect` (signs in through your browser, nothing")
-        print("  stored) — or `hermes pandora login` for the email + password fallback.")
+        print("  Run `hermes pandora login` (email + password — stored in the")
+        print("  OS keychain on Windows, or the profile .env when it is not)")
         return 1
     print("Pandora: signed in")
     print(f"  Account:  {status['username']}")
     auth_type = status.get("auth_type") or "unknown"
     print(f"  Auth:     {auth_type}{' (browser fallback)' if auth_type == 'browser' else ''}")
-    if status.get("sso_cookie"):
-        print("  Renew:    passwordless (SSO cookie) until it expires — ~1 yr, refreshed by use")
-    else:
-        print("  Renew:    saved credentials (no SSO cookie captured)")
+    print("  Renew:    saved credentials (automatic re-login when the token lapses)")
     print(f"  Creds:    {pandora_auth.credential_source()}")
     print(f"  Device:   {status['device_uuid']}")
     print(f"  Login at: {status['last_login']}")
@@ -545,7 +469,6 @@ def cmd_setup(args) -> int:
 
 
 _COMMANDS = {
-    "connect": cmd_connect,
     "login": cmd_login,
     "capture": cmd_capture,
     "import-session": cmd_import_session,
@@ -559,6 +482,6 @@ def handle(args) -> int:
     command = getattr(args, "pandora_command", None)
     func = _COMMANDS.get(command)
     if func is None:
-        print("Usage: hermes pandora {connect|login|capture|import-session|status|logout|setup}")
+        print("Usage: hermes pandora {login|capture|import-session|status|logout|setup}")
         return 1
     return func(args) or 0

@@ -454,8 +454,16 @@ Pending (next actions, in order):
       playbook forbids a full-wipe utility inside `subdir` (a packaged copy is
       deleted by the uninstall it exists for, which a tester hit). Docs now
       download the raw file from `main`; the script is location-independent.
+12. 2026-11-15 — ROLLBACK to password-based auth (v0.5.0): see §13. The
+    year-long SSO-token design (§11–§12, v0.4.0) is abandoned by user
+    decision — `connect`/`remint` removed, `login` (keychain-first password
+    storage, Windows Credential Manager) is primary again, `keyring>=25`
+    became a declared dependency (no user install needed). 129 tests
+    green. tinker's flat install updated in place; pending user step:
+    `hermes -p tinker pandora login` (getpass) so the password lands in
+    Credential Manager and 401s self-heal.
 
-## 10. Keychain credential storage (PLANNED 2026-11-13 — not started; DEMOTED to fallback — see §11)
+## 10. Keychain credential storage (IMPLEMENTED 2026-11-15 — PRIMARY password store as of §13; see the implementation record at the end of this section)
 
 Goal: stop persisting PANDORA_PASSWORD in plaintext in profile `.env`
 (spotted in the 2026-11-13 audit: 6 plaintext copies incl. 5 stale `.bak`
@@ -555,7 +563,55 @@ not a raw DPAPI blob) and keeps the single-resolution-path principle.
    keychain design itself remains the fallback if token-only UX is
    rejected.)
 
-## 11. ToS constraint + token-only design + 48h token-lifetime experiment (2026-11-13/14)
+### IMPLEMENTATION RECORD (2026-11-15) — shipped, with three design deltas
+
+User decision: fall back to the OS keychain password store rather than
+re-fight Chrome's app-bound encryption (the capture path stays primary;
+the keychain makes 401s self-heal even if the SSO re-mint fails).
+
+Shipped in commit `8063ee8`:
+
+| Piece | Where |
+|---|---|
+| Storage ops (`store/fetch/delete`, entry `Hermes pandora` / email) | `pandora/pandora_keychain.py` |
+| Secret source (`name=pandora_keychain`, bulk) | `pandora/pandora_keychain_source.py` |
+| Registration (`ctx.register_secret_source`, guarded) | `pandora/__init__.py` |
+| `--save-to auto\|keychain\|env` (default `auto`) | `pandora/pandora_cli.py` `cmd_login` |
+| Keychain-first `save_credentials`; entry removed by `logout` | `pandora/pandora_auth.py` |
+| 17 tests | `tests/test_keychain.py` (+ hermetic keychain block in `tests/test_credentials.py`) |
+
+Deltas from the original plan (all deliberate):
+
+1. **Bulk shape, not mapped.** The plan assumed the user would write
+   `secrets: pandora_keychain: {env: {PANDORA_PASSWORD: <account>}}`.
+   That is pointless for a fixed one-entry store the plugin itself writes:
+   the binding is not a user choice. The source is bulk-shaped, always
+   enabled (`is_enabled` → True with no config section), and yields nothing
+   until an entry exists for the profile's email — zero user configuration,
+   capture-only installs unaffected.
+2. **Entry account = the email** (`default` when unknown); the email comes
+   from `PANDORA_EMAIL` or the provider state's `username`, both already
+   resolved by `pandora_auth._secret`. One entry shared by all profiles of
+   the OS user, same coverage the managed env layer gave.
+3. **Explicit Windows-backend fallback.** Measured on this machine: a stray
+   `PYTHONPATH` (an Odoo install venv) shadows `cffi`, so keyring's
+   Windows dependency import raises and auto-selection lands on
+   `keyring.backends.fail.Keyring`. Core's `os_keyring()` correctly refuses
+   it; the plugin then probes `WinVaultKeyring` explicitly with a
+   write/read/delete and only uses it once proven (and calls
+   `keyring.core.set_keyring` so the rest of the process agrees).
+   Verified for real: clean env → `Windows WinVaultKeyring`, store/fetch/
+   delete round trip OK; polluted env → safe degradation to `.env` with
+   `available()` naming the `fail` backend.
+
+Hard requirements kept from the plan: getpass UX unchanged; non-interactive
+re-login unchanged (relogin resolves the password through the scope, so the
+keychain and `.env` paths are indistinguishable downstream); `logout` +
+wipe delete the entry; `status` reports `Credentials: keychain`; the
+fetch-once-per-process caveat stands (a rotated password applies on the
+next gateway start).
+
+## 11. ToS constraint + token-only design + 48h token-lifetime experiment (2026-11-13/14) — SUPERSEDED by §13 (kept as the history of the abandoned year-long-token design)
 
 ### Constraint (user-stated, 2026-11-13)
 Pandora ToS: credentials must NOT be stored with a third party.
@@ -701,7 +757,7 @@ The 48 h frozen-token probes still measure the RAW token lifetime
 
 ---
 
-## 12. `hermes pandora connect` — automatic browser capture (IMPLEMENTED 2026-11-14)
+## 12. `hermes pandora connect` — automatic browser capture (IMPLEMENTED 2026-11-14; REMOVED by §13 — kept as history)
 
 Goal (user): a new user who already has a Pandora account should get a working,
 password-free session from the normal install path with one obvious command —
@@ -887,3 +943,82 @@ Product response (implemented 2026-11-15):
 - Tests: 158 green (was 143) covering selection (default vs signed-in vs
   guest-SSO vs locked vs explicit vs no-browsers), session-state scanning,
   version parsing, and the three guidance branches.
+
+---
+
+## 13. ROLLBACK to password-based auth — the year-long-token design is abandoned (user decision 2026-11-15, v0.5.0)
+
+Decision (user, 2026-11-15): the attempt at a long-lived (≈1-year) token —
+the SSO-cookie / passwordless re-mint design of §11–§12 (`pandora connect`,
+`remint_session()`, CACHED_LOGIN parity) — did not succeed in live use.
+Abandon it. Go back to the classic design: store the account password and
+re-login with it on 401, with storage Windows-native and requiring **no
+extra install for the user**:
+
+- Primary: `hermes pandora login` (getpass). The password is stored in the
+  OS keychain = **Windows Credential Manager** (keyring's WinVault backend;
+  entry `Hermes pandora` / account email, shared by all profiles of the OS
+  user). `keyring>=25` is now a DECLARED dependency of the plugin
+  (pyproject), so a public install (`--yes-deps`) provides it automatically:
+  on Windows keyring pulls in pywin32-ctypes (`sys_platform == "win32"`
+  marker), on Linux SecretStorage/jeepney, on macOS it is native — nothing
+  the user installs by hand.
+- Fallback: the profile `.env` (or the managed env layer / an external
+  secret source) when the keychain is unreachable — `--save-to auto`
+  (default) chooses keychain-first and removes the `.env` lines on a
+  successful keychain write, `--save-to env` forces the file,
+  `--save-to keychain` refuses to degrade.
+- `relogin()` = stored password only (the v0.3.x shape, with
+  keychain-aware error messages). No more passwordless re-mint: when the
+  token lapses (≈4 h idle), the plugin re-logs in with the stored
+  password.
+
+What was removed (this change, v0.5.0):
+
+- `pandora_browser_connect.py` + the `hermes pandora connect` command +
+  `tests/test_connect.py` — connect's reason for existing was capturing the
+  SSO cookie for the passwordless design; on Chrome ≥137 its copy path is
+  structurally dead anyway (§12 DISCOVERY).
+- `pandora_auth.remint_session()`, the SSO-cookie-first order in
+  `relogin()` (be37be3), the `SSO_COOKIE_NAME` constant, the `sso_cookie`
+  status field, and every user-visible "passwordless / ~1 yr / SSO cookie"
+  claim (CLI prints, both READMEs, the bundled pandora-usage skill,
+  plugin.yaml env descriptions, STORE.md). The root README was re-synced
+  from the package copy; the two differ only in the hero-image path line,
+  as before.
+
+What was kept:
+
+- `capture` + `import-session` (v0.3.x lineage) as the PerimeterX-403
+  escape hatch, including b687352's server-minted `anonymousLogin` fallback
+  and the guest-session guard. A captured session works until its token
+  lapses; renewal then needs a stored password — a profile that only ever
+  imported a session must run one `hermes pandora login` first.
+- The 8063ee8 keychain machinery (pandora_keychain.py,
+  pandora_keychain_source.py, `--save-to`, logout deleting the entry,
+  hermetic keychain tests) — promoted from fallback to the DEFAULT store.
+- §10's keyring landmine handling (explicit WinVault probe +
+  `set_keyring`): a polluted PYTHONPATH still degrades safely to `.env`,
+  and `pandora_keychain.available()` names the backend for diagnosis.
+
+State after this change:
+
+- Version 0.5.0 (pyproject + plugin.yaml). Committed locally; origin still
+  points at 54564ee (v0.4.0) — the rollback lands on the next push (user
+  approval required per the standing rule), and the store catalog entry
+  (pinned at 77bf647, which predates both designs) must be re-pinned to the
+  pushed v0.5.0 SHA before any store update can carry it.
+- Tests: 129 green (was 176: test_connect.py deleted; the remint/SSO tests
+  in test_auth.py deleted; relogin tests pinned to the password shape,
+  including a user-facing-message check pointing at `pandora login`).
+- Live: tinker (the only home with an install — a FLAT copy, no provenance
+  markers) was updated in place. Its pandora session is already of the
+  classic shape (`auth_type: password`, no SSO cookie), so nothing about its
+  session changes — but no password is stored for it anywhere yet
+  (`Creds: none`): the user runs `hermes -p tinker pandora login` once
+  (getpass in the user's own terminal; never in chat), which stores the
+  password in Credential Manager, after which 401s self-heal and
+  `status` reports `Creds: keychain`.
+- Credential Manager hygiene: a leaked test entry (`Hermes pandora` /
+  `me@example.com` — the test email from test_auth.py, written during
+  pre-fixture test runs) was deleted from the store.

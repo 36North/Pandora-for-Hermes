@@ -44,8 +44,8 @@ Plugins install **per profile**: the agent tools and the chip's backend exist on
 Install **Pandora** from **Capabilities → Plugins** in Hermes Desktop. The app installs the plugin into the profile it is running and adds the status-bar chip immediately.
 
 ```bash
-hermes -p <profile> pandora setup   # optional: pre-fetch the SHA-256-verified mpv build (shared across profiles)
-hermes -p <profile> pandora login   # sign in to Pandora with your email + password
+hermes -p <profile> pandora setup     # optional: pre-fetch the SHA-256-verified mpv build (shared across profiles)
+hermes -p <profile> pandora login     # sign in — the password is stored in the OS keychain (Windows Credential Manager), or the profile .env if that is not available
 ```
 
 ### 2. CLI only
@@ -54,12 +54,12 @@ hermes -p <profile> pandora login   # sign in to Pandora with your email + passw
 hermes -p <profile> plugins install 36North/Pandora-for-Hermes#pandora --yes-deps --enable
 hermes -p <profile> gateway restart   # if the installer says the gateway needs it
 hermes -p <profile> pandora setup
-hermes -p <profile> pandora login
+hermes -p <profile> pandora login     # sign in (email + password)
 hermes -p <profile> tools enable pandora
 ```
 
-Install the plugin (with its `pychromecast` dependency), fetch mpv, sign in,
-then enable the toolset once. Restart the gateway only if the installer says
+Install the plugin (with its dependencies, including the `keyring` package that
+backs the password store), fetch mpv, sign in, then enable the toolset once. Restart the gateway only if the installer says
 so — until it happens the plugin's tools stay unloaded, and the seven agent
 tools then work from the terminal and with the agent, no desktop app required
 (see [CLI-only use](#cli-only-use-no-desktop-app)).
@@ -70,7 +70,7 @@ tools then work from the terminal and with the agent, no desktop app required
 hermes -p <profile> plugins install 36North/Pandora-for-Hermes#pandora --yes-deps --enable
 hermes -p <profile> gateway restart   # if the installer says the gateway needs it
 hermes -p <profile> pandora setup
-hermes -p <profile> pandora login
+hermes -p <profile> pandora login     # sign in (email + password)
 hermes -p <profile> tools enable pandora
 ```
 
@@ -118,12 +118,12 @@ if you use either, follow up with the script to finish. Details:
 
 | Command | What it does |
 |---|---|
-| `hermes pandora status` | Login state, account, device id, player state, output |
-| `hermes pandora login` | Email + password sign-in (`--email`, `--no-browser`, `--signup`) |
-| `hermes pandora logout` | Remove the session (`--keep-credentials` keeps email/password) |
+| `hermes pandora status` | Login state, account, credential source, device id, player state, output |
+| `hermes pandora login` | **Sign in** with email + password. The password is stored in the OS keychain (Windows Credential Manager on Windows, entry `Hermes pandora` / your account email — shared by every Hermes profile of the OS user); `--save-to env` keeps it in the profile `.env` instead, `--save-to keychain` refuses the fallback |
+| `hermes pandora logout` | Remove the session and the stored password (`--keep-credentials` keeps the email/password) |
 | `hermes pandora setup` | Download/verify the portable mpv (`--force`, `--url`) |
 | `hermes pandora capture` | PerimeterX fallback: listen for a session from your signed-in browser (`--port`, `--wait`, `--no-browser`) |
-| `hermes pandora import-session` | Store a session token copied from devtools (`--token`, `--csrf`, `--username`) |
+| `hermes pandora import-session` | Store a session token copied from devtools (`--token`, `--csrf`, `--username`, `--cookie NAME=VALUE`) |
 
 ---
 
@@ -372,7 +372,7 @@ is rebuilt (core behavior, the same for every plugin).
 
 | Variable | Purpose |
 |---|---|
-| `PANDORA_EMAIL` / `PANDORA_PASSWORD` | Saved by `pandora login` into the **active profile's** secret scope (`.env`, or your external secret source). Put them in the managed env layer instead and every profile shares one login |
+| `PANDORA_EMAIL` / `PANDORA_PASSWORD` | Only relevant if you keep them in a file: by default `pandora login` stores the password in the **OS keychain** (Windows Credential Manager) and writes nothing to disk. If you opt into the file fallback (`--save-to env`) or configure an external secret source, the values land in the **active profile's** secret scope (`.env`, or your external secret source). Put them in the managed env layer instead and every profile shares one login |
 | `PANDORA_API_BASE_URL` | Override the Pandora web API base (default `https://www.pandora.com`) |
 | `PANDORA_MPV_PATH` | Use this mpv; wins over the downloaded build |
 | `PANDORA_MPV_URL` | Portable mpv zip for `pandora setup` / first play (default: the official `mpv-player/mpv` v0.42.0 Windows build, SHA-256 pinned in code) |
@@ -386,7 +386,8 @@ is rebuilt (core behavior, the same for every plugin).
 | Path | Contents |
 |---|---|
 | `<active profile>/auth.json` → `providers.pandora` | session token, device id, account — per profile (Spotify convention) |
-| `<active profile>/.env` | `PANDORA_EMAIL` + `PANDORA_PASSWORD` (written by `pandora login`) |
+| OS keychain (Windows Credential Manager / macOS Keychain) | the `pandora login` password, entry `Hermes pandora` / your account email (default) — shared by every profile of the OS user, never written to disk |
+| `<active profile>/.env` | `PANDORA_EMAIL` + `PANDORA_PASSWORD` — only when the keychain is unreachable or you chose `--save-to env` |
 | `$HERMES_MANAGED_DIR/.env` | **optional** — the same two values here serve every profile, so one login covers all of them |
 | `<launch home>/plugin-data/pandora/bin/` | downloaded mpv + its licenses (shared across profiles) |
 | `<launch home>/plugin-data/pandora/diag.log` | cast/audio diagnostics (JSON lines, rotated) |
@@ -394,11 +395,13 @@ is rebuilt (core behavior, the same for every plugin).
 | `<launch home>/plugins/pandora/` | the installed plugin (and `dashboard/` backend) |
 | `<launch home>/plugins/pandora/scripts/full-wipe-pandora-plugin.ps1` | full-uninstall script — shipped in the package; `plugins remove` deletes it, so re-download from the repository if already uninstalled (see Uninstall) |
 
-Credentials resolve per profile through Hermes's secret scope (`.env`, any
-external secret source, and the managed env layer). A profile without a saved
-session re-logs in automatically on first use when the credentials are
-resolvable — so with the managed env set once, there is no per-profile login and
-no shared session file. Each profile gets its own Pandora "device" id.
+Credentials resolve per profile through Hermes's secret scope (the OS
+keychain entry the plugin registers, `.env`, any external secret source,
+and the managed env layer). A profile without a saved session re-logs in
+automatically on first use when the credentials are resolvable — so with
+the managed env set once (or one keychain login for the OS user), there is
+no per-profile login and no shared session file. Each profile gets its own
+Pandora "device" id.
 
 ---
 
@@ -434,10 +437,25 @@ switch and the chip appears live; no further restart needed.
 backend runs in the gateway, which v0.23+ isolates from plugin code. The plugin
 self-loads its package for this case; if you still see it, restart the gateway.
 
-**Login is blocked (PerimeterX / 403)** — Pandora occasionally refuses scripted
-logins. Run `hermes pandora capture`, open pandora.com signed in, and paste the
-printed snippet into the browser console; the session is handed to the plugin.
-`hermes pandora import-session --token <token>` does the same by hand.
+**"No stations found" / the dashboard is empty right after capturing a
+session** — the capture got Pandora's *anonymous* (guest) session, which
+happens when the browser you ran the snippet in is not signed in to
+pandora.com. The snippet detects this and refuses to send; sign in to
+pandora.com in that browser, wait for the home page, and run it again.
+
+**Login is blocked (PerimeterX / 403)** — Pandora occasionally refuses
+scripted logins. Run `hermes pandora capture` and paste the printed snippet
+into the console (F12) of your signed-in pandora.com tab — the browser POSTs
+the session token straight to the plugin — or store the token by hand with
+`hermes pandora import-session --token <token> --csrf <csrftoken cookie>`.
+
+**"Session expired" / frequent re-sign-in** — Pandora invalidates idle
+tokens after about 4 hours. As long as `hermes pandora login` was run (so
+the password sits in the OS keychain, or in `.env`/the managed env layer
+when the keychain is unavailable), the plugin re-logs in automatically on
+the next 401 and you never notice. If `hermes pandora status` shows
+`Creds: none`, no password is stored anywhere this profile can see — run
+`hermes pandora login` once and every later expiry is handled on its own.
 
 **"mpv is required for local playback"** — run `hermes pandora setup`, or set
 `PANDORA_MPV_PATH`. A failed download prints the URL and expected hash; override
@@ -465,14 +483,18 @@ without it the gateway's file logging can go quiet. The plugin writes
 ## Security and privacy
 
 - Credentials live only on your machine and flow only through Hermes's secret
-  scope: the session token in the profile's `auth.json`, and
-  `PANDORA_EMAIL`/`PANDORA_PASSWORD` in the profile's `.env` (or an external
-  secret source you configure — the plugin reads it via `get_secret`, exactly
-  like every other Hermes plugin credential). The plugin keeps no credential
+  scope: the session token in the profile's `auth.json`, and — when you keep
+  them in a file — `PANDORA_EMAIL`/`PANDORA_PASSWORD` in the profile's `.env`
+  (or an external secret source you configure). By default `hermes pandora
+  login` never writes the password to a file: it stores it in the OS keychain
+  (Windows Credential Manager, entry `Hermes pandora` / your account email),
+  which Windows encrypts with your own login; `pandora login --save-to env`
+  opts into the `.env` file instead. The plugin keeps no other credential
   store of its own and never touches another profile's files. `hermes pandora
-  status` reports `Creds: env` (a `(from <source>)` suffix names an external
-  secret source). `hermes pandora logout` removes the session and the stored
-  password. For at-rest encryption, use an external secret source (e.g. a
+  status` reports `Creds: keychain` (or `env`, with a `(from <source>)`
+  suffix naming an external secret source). `hermes pandora logout` removes
+  the session, the keychain entry and any stored `.env` lines. If you prefer
+  a third-party-managed secret, use an external secret source (e.g. a
   Bitwarden-backed source); the value is then never written to a file at all.
 - The plugin talks to pandora.com directly. No telemetry, no analytics, no
   third-party service.

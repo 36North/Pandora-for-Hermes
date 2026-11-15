@@ -102,16 +102,21 @@ capabilities:
   only to describe what it interoperates with; no Pandora logo or artwork is
   bundled.
 - **Credentials:** the plugin logs into the user's own Pandora account with
-  email + password (`hermes pandora login`). Credentials flow only through
-  Hermes's secret scope: `pandora login` writes `PANDORA_EMAIL`/`PANDORA_PASSWORD`
-  into the ACTIVE profile's `.env` (or the user's external secret source), and
-  the code reads them via `agent.secret_scope.get_secret`. The session token
-  plus the PerimeterX cookie jar live in the active profile's `auth.json`
-  (`providers.pandora`, same convention as the official Spotify plugin). For
-  all-profiles use, the two values can be placed in the managed env layer
-  (`$HERMES_MANAGED_DIR/.env`) instead. The plugin keeps no credential store of
-  its own and never reads another profile's files. No credentials are sent
-  anywhere except pandora.com.
+  email + password (`hermes pandora login`). By default the password is
+  stored in the OS keychain (Windows Credential Manager on Windows, entry
+  `Hermes pandora` / account email, via the plugin's `keyring` dependency —
+  no separate user install); when the keychain is unreachable, or when the
+  user passes `--save-to env`, the values are written as
+  `PANDORA_EMAIL`/`PANDORA_PASSWORD` into the ACTIVE profile's `.env` (or
+  the user's external secret source). All reads go through
+  `agent.secret_scope.get_secret` (the keychain entry is registered as a
+  plugin secret source). The session token plus the cookie jar live in the
+  active profile's `auth.json` (`providers.pandora`, same convention as the
+  official Spotify plugin). For all-profiles use, the two values can be
+  placed in the managed env layer (`$HERMES_MANAGED_DIR/.env`) instead. The
+  plugin keeps no other credential store of its own and never reads another
+  profile's files. `pandora logout` deletes the keychain entry and any
+  stored `.env` lines. No credentials are sent anywhere except pandora.com.
 - **Terms of Service:** the plugin uses automated access to pandora.com (the web
   player's own endpoints) with the user's own account. Pandora's Terms of Use
   restrict access to its official applications and may permit account
