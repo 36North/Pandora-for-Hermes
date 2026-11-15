@@ -837,3 +837,53 @@ Product response:
   background/tray processes) so the snapshot can mirror the cookie DB, then run
   connect. Signing in inside the window remains the one-time alternative and is
   the only path that also works with Chrome left open.
+
+### DISCOVERY 2026-11-15: Chrome ≥137 app-bound-encrypts profile cookies — the copy path is structurally dead on modern Chrome (measured on Chrome 157)
+
+The "fully quit Chrome" path above was assumed to work once the lock was gone.
+It does not, on modern Chrome. Measured live on this machine (2026-11-15):
+
+- Chrome **157** fully quit (no `chrome.exe` process at all). Fresh
+  `snapshot_real_profile("chrome")` taken by the plugin: the pre-launch copy
+  held the **complete real profile — 3,406 cookies**, including the live
+  pandora.com set (`lithiumSSO%3Apandora.prod` vlen=426 created the same
+  morning, `at`, `wrt`, `visid_incap_2389555`, Optanon*, `_pxhd`, `_dd_s`).
+  `os_crypt.encrypted_key` in the copy's `Local State` is byte-identical to
+  the live one (DPAPI still not the blocker).
+- Launched the **same** `chrome.exe` binary (same install path, same Windows
+  user) on the copy with `--user-data-dir=<copy>` + CDP port. The window
+  opened **signed out**, Pandora minted a guest session, and the post-run
+  cookie DB contained **only the ~9 cookies that window minted itself** —
+  zero of the 3,406 copied cookies survived (checked pre- vs post-launch).
+- Conclusion: Chrome ≥137's app-bound cookie encryption (introduced M137)
+  wraps the cookie keys in a way that is not satisfied by a copied profile,
+  even with the identical binary. Chrome silently discards every cookie it
+  cannot decrypt, which is also why the earlier "2 MB DB with a handful of
+  rows" signature appeared: it was not (only) a torn copy — on ≥137 it is the
+  *normal* outcome of launching any copy.
+
+Product response (implemented 2026-11-15):
+
+- `find_browser()` now picks the browser the user is actually signed into
+  pandora.com on — it scans the installed Chromium browsers' cookie DBs
+  (readable while the browser is not running) for a real account session
+  (`lithiumSSO` SSO cookie **plus** the `at` auth cookie; a guest SSO never
+  qualifies) and prefers it over the OS default. This also fixes a latent
+  bug: the detected OS default is a browser *key* (e.g. `edge`), which the
+  old code passed to `os.path.exists()`, so it always fell back to the first
+  installed Chromium (Chrome) regardless of the user's default browser.
+- `connect()` records whether the launched copy contained an SSO cookie
+  (`snapshot_has_sso`) and the browser's major version
+  (`browser_major_version`, from CDP `/json/version`). On a failed run:
+  version ≥ 137 → the message explains the app-bound-encryption wall and
+  points at `hermes pandora capture` (snippet in the user's own signed-in
+  browser — no copy, no CDP, no password, works while the browser is
+  running) or a one-time sign-in in the window; it no longer advises
+  pointless browser restarts. Version < 137 → the classic
+  "quit the browser and re-run" advice remains (copies really do work there).
+- Ranked paths on a Chrome ≥137 machine: **(1) `pandora capture`** in the
+  user's real, signed-in browser; (2) one-time sign-in in connect's window;
+  (3) connect's automatic copy path — only on browsers < 137.
+- Tests: 158 green (was 143) covering selection (default vs signed-in vs
+  guest-SSO vs locked vs explicit vs no-browsers), session-state scanning,
+  version parsing, and the three guidance branches.

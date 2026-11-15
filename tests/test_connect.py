@@ -87,14 +87,19 @@ ANON = {"token": 58, "onSignIn": False, "sso": True, "stations": 0,
 
 
 def _wire(monkeypatch, *, states, summary, payload, jar=None,
-          verify=None, launch_recorder=None):
+          verify=None, launch_recorder=None, copy_has_sso=False, major=157,
+          locked=False, browser_key="chrome"):
     """Patch every side-effecting seam in bc.connect."""
     fakes: dict[str, object] = {}
     monkeypatch.setattr(bc, "time", FakeTime())
     monkeypatch.setattr(bc, "POLL_INTERVAL", 0)
-    monkeypatch.setattr(bc, "find_chrome", lambda explicit="": "C:/fake/chrome.exe")
-    monkeypatch.setattr(bc, "snapshot_profile", lambda: "C:/fake/profile-copy")
-    monkeypatch.setattr(bc, "live_profile_locked", lambda: False)
+    monkeypatch.setattr(bc, "find_browser",
+                        lambda explicit="": (browser_key, "C:/fake/chrome.exe"))
+    monkeypatch.setattr(bc, "snapshot_profile",
+                        lambda key="chrome": "C:/fake/profile-copy")
+    monkeypatch.setattr(bc, "live_profile_locked", lambda key="chrome": locked)
+    monkeypatch.setattr(bc, "snapshot_has_sso", lambda dst: copy_has_sso)
+    monkeypatch.setattr(bc, "browser_major_version", lambda port: major)
     monkeypatch.setattr(bc, "_free_port", lambda: 9444)
     monkeypatch.setattr(bc, "wait_for_cdp", lambda port, timeout=90.0: None)
     monkeypatch.setattr(bc, "page_ws_url", lambda port, timeout=30.0: "ws://fake")
@@ -330,10 +335,10 @@ def test_connect_stores_when_verification_is_unavailable(monkeypatch):
 
 
 def test_connect_locked_profile_never_launches(monkeypatch):
-    def _snap():
+    def _snap(key="chrome"):
         raise bc.ConnectError("Chrome has this profile locked — close every "
                               "Chrome window and run `hermes pandora connect` again.")
-    monkeypatch.setattr(bc, "find_chrome", lambda explicit="": "C:/fake/chrome.exe")
+    monkeypatch.setattr(bc, "find_browser", lambda explicit="": ("chrome", "C:/fake/chrome.exe"))
     monkeypatch.setattr(bc, "snapshot_profile", _snap)
     monkeypatch.setattr(bc, "launch_browser",
                         lambda *a, **k: pytest.fail("launch must not be attempted"))
@@ -345,7 +350,7 @@ def test_connect_locked_profile_never_launches(monkeypatch):
 def test_connect_missing_chrome(monkeypatch):
     def _find(explicit=""):
         raise bc.ConnectError("no Chrome/Chromium found — install Chrome, or pass --chrome PATH")
-    monkeypatch.setattr(bc, "find_chrome", _find)
+    monkeypatch.setattr(bc, "find_browser", _find)
     with pytest.raises(bc.ConnectError):
         bc.connect(wait=5)
 
@@ -370,22 +375,25 @@ def test_normalize_cookie_name():
 
 
 def test_connect_explains_a_locked_profile(monkeypatch):
-    """Chrome running => the copy can only be the last snapshot. connect must say
-    so instead of blaming the account, because the user IS signed in in Chrome."""
+    """Modern Chrome (>=137) + running profile: the honest diagnosis is
+    app-bound cookie encryption — a copy can NEVER carry the sign-in, so the
+    advice must point at `pandora capture`, not at pointless restarts."""
     payload = {"auth_token": TOKEN, "csrf_token": "", "cookies": {SSO: "v"}}
     fakes, factory, verify = _wire(monkeypatch, states=[dict(ANON)] * 40,
                                    summary={"ok": True, "source": "s", "tokenLen": 58,
                                             "sso": True, "jarSize": 1},
-                                   payload=payload, verify=0)
-    monkeypatch.setattr(bc, "live_profile_locked", lambda: True)
+                                   payload=payload, verify=0,
+                                   copy_has_sso=True, major=157, locked=True)
     lines: list[str] = []
     result = bc.connect(wait=20, store=lambda *a, **k: None,
                         _cdp_factory=factory, _verify=verify, log=lines.append)
     assert not result.ok and result.reason == "anonymous_session"
     text = "\n".join(lines)
     assert "holds its profile lock" in text
-    assert "could not inherit the sign-in you have in your own Chrome" in text
-    assert "including background/tray" in text
+    assert "app-bound-encrypts" in text
+    assert "hermes pandora capture" in text
+    assert "will not help on version 137+" in text
+    assert "Quit" not in text and "background/tray" not in text
 
 
 def test_live_profile_locked_reads_the_real_cookie_db(monkeypatch, tmp_path):
@@ -473,3 +481,220 @@ def test_capture_listener_answers_pna_preflight():
     finally:
         server.shutdown()
         server.server_close()
+
+
+# ── browser selection: use the browser that IS signed in ────────────────────
+
+class FakeBrowserHelpers:
+    """Stands in for hermes_cli.browser_connect in the selection tests."""
+
+    UNSUPPORTED_CHANNEL = "UNSUPPORTED_CHANNEL"
+
+    def __init__(self, default="edge", installed=(), session_dirs=None):
+        self.default = default
+        self.installed = set(installed)
+        self.session_dirs = session_dirs or {}
+
+    def detect_default_chromium(self, system=None):
+        return self.default
+
+    def chromium_executable(self, key, system=None):
+        return f"C:/fake/{key}.exe" if key in self.installed else None
+
+    def real_profile_data_dir(self, key, system=None):
+        return self.session_dirs.get(key, "")
+
+
+def _cookie_db(path, names, host=".pandora.com"):
+    """A minimal Chromium cookie DB: just the names we assert on."""
+    import sqlite3
+    path.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(str(path))
+    db.execute("CREATE TABLE cookies (name TEXT, host_key TEXT)")
+    for name in names:
+        db.execute("INSERT INTO cookies (name, host_key) VALUES (?, ?)", (name, host))
+    db.commit()
+    db.close()
+
+
+def test_find_browser_prefers_os_default_when_no_sessions(monkeypatch, tmp_path):
+    """The key-vs-path bug: the detected default is a *key* ('edge'), not a path;
+    it must resolve to the Edge executable, not fall back to Chrome."""
+    helpers = FakeBrowserHelpers(default="edge", installed=("chrome", "edge"))
+    monkeypatch.setattr(bc, "_hermes_browser_helpers", lambda: helpers)
+    assert bc.find_browser() == ("edge", "C:/fake/edge.exe")
+    assert bc.find_chrome() == "C:/fake/edge.exe"
+
+
+def test_find_browser_prefers_signed_in_browser_over_default(monkeypatch, tmp_path):
+    """The user's session lives in Chrome but Edge is the OS default — connect
+    must launch Chrome (the browser that is signed in), not the default."""
+    chrome_dir = tmp_path / "chrome-ud"
+    edge_dir = tmp_path / "edge-ud"
+    _cookie_db(chrome_dir / "Default" / "Network" / "Cookies",
+               ["lithiumSSO%3Apandora.prod", "at"])
+    (edge_dir / "Default" / "Network").mkdir(parents=True)  # no cookie DB
+    helpers = FakeBrowserHelpers(default="edge", installed=("chrome", "edge"),
+                                 session_dirs={"chrome": str(chrome_dir),
+                                               "edge": str(edge_dir)})
+    monkeypatch.setattr(bc, "_hermes_browser_helpers", lambda: helpers)
+    assert bc.find_browser() == ("chrome", "C:/fake/chrome.exe")
+
+
+def test_find_browser_ignores_guest_sso(monkeypatch, tmp_path):
+    """A guest lithiumSSO (anonymous visitor) without the `at` auth cookie is
+    NOT a sign-in — it must not win browser selection."""
+    chrome_dir = tmp_path / "chrome-ud"
+    _cookie_db(chrome_dir / "Default" / "Network" / "Cookies",
+               ["lithiumSSO%3Apandora.prod", "csrftoken"])
+    helpers = FakeBrowserHelpers(default="edge", installed=("chrome", "edge"),
+                                 session_dirs={"chrome": str(chrome_dir)})
+    monkeypatch.setattr(bc, "_hermes_browser_helpers", lambda: helpers)
+    assert bc.find_browser() == ("edge", "C:/fake/edge.exe")
+
+
+def test_find_browser_skips_locked_browser(monkeypatch, tmp_path):
+    """A running browser has an unreadable cookie DB, so its session can't be
+    seen — selection falls back to the default and the post-failure guidance
+    points at capture in the browser that actually holds the session."""
+    chrome_dir = tmp_path / "chrome-ud"
+    _cookie_db(chrome_dir / "Default" / "Network" / "Cookies",
+               ["lithiumSSO%3Apandora.prod", "at"])
+    helpers = FakeBrowserHelpers(default="edge", installed=("chrome", "edge"),
+                                 session_dirs={"chrome": str(chrome_dir)})
+    monkeypatch.setattr(bc, "_hermes_browser_helpers", lambda: helpers)
+    monkeypatch.setattr(bc, "_can_read", lambda path: False)
+    assert bc.find_browser() == ("edge", "C:/fake/edge.exe")
+
+
+def test_find_browser_explicit_path_keeps_chrome_profile(monkeypatch, tmp_path):
+    exe = tmp_path / "chrome.exe"
+    exe.write_bytes(b"x")
+    helpers = FakeBrowserHelpers(default="edge", installed=("chrome", "edge"))
+    monkeypatch.setattr(bc, "_hermes_browser_helpers", lambda: helpers)
+    assert bc.find_browser(str(exe)) == ("chrome", str(exe))
+    with pytest.raises(bc.ConnectError):
+        bc.find_browser(str(tmp_path / "missing.exe"))
+
+
+def test_find_browser_no_browsers_raises(monkeypatch):
+    monkeypatch.setattr(bc, "_hermes_browser_helpers",
+                        lambda: FakeBrowserHelpers(installed=()))
+    with pytest.raises(bc.ConnectError, match="no Chrome/Chromium found"):
+        bc.find_browser()
+
+
+def test_find_browser_ignores_unsupported_channel_default(monkeypatch):
+    """A Chrome Beta/Dev/Canary OS default is a sentinel, not a key."""
+    helpers = FakeBrowserHelpers(default=FakeBrowserHelpers.UNSUPPORTED_CHANNEL,
+                                 installed=("edge",))
+    monkeypatch.setattr(bc, "_hermes_browser_helpers", lambda: helpers)
+    assert bc.find_browser() == ("edge", "C:/fake/edge.exe")
+
+
+def test_browser_session_state_account_session(monkeypatch, tmp_path):
+    data = tmp_path / "ud"
+    _cookie_db(data / "Default" / "Network" / "Cookies",
+               ["lithiumSSO%3Apandora.prod", "at", "wrt"])
+    state = bc._browser_session_state(str(data))
+    assert state == {"profile": "Default", "locked": False,
+                     "sso": True, "auth": True}
+
+
+def test_browser_session_state_guest_or_missing(monkeypatch, tmp_path):
+    data = tmp_path / "ud"
+    _cookie_db(data / "Default" / "Network" / "Cookies", ["lithiumSSO%3Apandora.prod"])
+    assert bc._browser_session_state(str(data))["sso"] is True
+    assert bc._browser_session_state(str(data))["auth"] is False
+    assert bc._browser_session_state(str(tmp_path / "nope")) == {}
+
+
+def test_browser_session_state_locked(monkeypatch, tmp_path):
+    data = tmp_path / "ud"
+    _cookie_db(data / "Default" / "Network" / "Cookies",
+               ["lithiumSSO%3Apandora.prod", "at"])
+    monkeypatch.setattr(bc, "_can_read", lambda path: False)
+    state = bc._browser_session_state(str(data))
+    assert state["locked"] is True and state["sso"] is False
+    # a locked store must never be mistaken for signed-in (selection skips it)
+    assert not (state.get("sso") and state.get("auth"))
+
+
+def test_snapshot_has_sso(monkeypatch, tmp_path):
+    data = tmp_path / "copy"
+    _cookie_db(data / "Default" / "Network" / "Cookies",
+               ["lithiumSSO%3Apandora.prod", "at"])
+    assert bc.snapshot_has_sso(str(data)) is True
+    assert bc.snapshot_has_sso(str(tmp_path / "empty")) is False
+
+
+def test_browser_major_version(monkeypatch):
+    def _fake_json(port, path):
+        assert path == "/json/version"
+        return version_payload
+    for version_payload, expected in (
+        ({"Browser": "Chrome/157.0.8103.51"}, 157),
+        ({"Browser": "Edg/140.0.2584.84"}, 140),
+        ({"Browser": "Chrome/136.0.7103.92"}, 136),
+        ({"Browser": "???"}, 0),
+    ):
+        monkeypatch.setattr(bc, "_http_json", _fake_json)
+        assert bc.browser_major_version(9) == expected
+    def _dead(port, path):
+        raise OSError("no port")
+    monkeypatch.setattr(bc, "_http_json", _dead)
+    assert bc.browser_major_version(9) == 0
+
+
+# ── failure guidance: the advice must match what the machine can do ────────
+
+def test_connect_discarded_cookies_points_to_capture(monkeypatch):
+    """Chrome >=137 measured behaviour: the copy carried the SSO cookie but the
+    browser discarded every copied cookie (app-bound encryption) — the page
+    stays signed out. The advice must be `pandora capture`, not 'quit Chrome'."""
+    payload = {"auth_token": TOKEN, "csrf_token": "", "cookies": {SSO: "v"}}
+    fakes, factory, verify = _wire(
+        monkeypatch, states=[dict(ANON)] * 40,
+        summary={"ok": True, "source": "s", "tokenLen": 58, "sso": True, "jarSize": 1},
+        payload=payload, verify=0, copy_has_sso=True, major=157)
+    lines: list[str] = []
+    result = bc.connect(wait=20, store=lambda *a, **k: None,
+                        _cdp_factory=factory, _verify=verify, log=lines.append)
+    assert not result.ok and result.reason == "anonymous_session"
+    text = "\n".join(lines)
+    assert "app-bound-encrypts" in text
+    assert "hermes pandora capture" in text
+    assert "Quit" not in text and "background/tray" not in text
+
+
+def test_connect_old_chrome_still_advises_quit(monkeypatch):
+    """Pre-137 browsers can decrypt copied cookies — there, quitting the
+    browser and re-copying genuinely works, so the old advice stays."""
+    payload = {"auth_token": TOKEN, "csrf_token": "", "cookies": {SSO: "v"}}
+    fakes, factory, verify = _wire(
+        monkeypatch, states=[dict(ANON)] * 40,
+        summary={"ok": True, "source": "s", "tokenLen": 58, "sso": True, "jarSize": 1},
+        payload=payload, verify=0, copy_has_sso=True, major=120, locked=True)
+    lines: list[str] = []
+    result = bc.connect(wait=20, store=lambda *a, **k: None,
+                        _cdp_factory=factory, _verify=verify, log=lines.append)
+    assert not result.ok and result.reason == "anonymous_session"
+    text = "\n".join(lines)
+    assert "Quit" in text
+    assert "background/tray" in text
+    assert "hermes pandora capture" not in text
+
+
+def test_connect_no_session_anywhere_advises_window_signin(monkeypatch):
+    payload = {"auth_token": TOKEN, "csrf_token": "", "cookies": {SSO: "v"}}
+    fakes, factory, verify = _wire(
+        monkeypatch, states=[dict(ANON)] * 40,
+        summary={"ok": True, "source": "s", "tokenLen": 58, "sso": True, "jarSize": 1},
+        payload=payload, verify=0, copy_has_sso=False, major=100)
+    lines: list[str] = []
+    result = bc.connect(wait=20, store=lambda *a, **k: None,
+                        _cdp_factory=factory, _verify=verify, log=lines.append)
+    assert not result.ok and result.reason == "anonymous_session"
+    text = "\n".join(lines)
+    assert "No saved pandora.com session" in text
+    assert "Sign in once in the window" in text
