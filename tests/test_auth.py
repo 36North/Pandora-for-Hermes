@@ -372,6 +372,22 @@ def test_capture_snippet_collects_cookies():
     assert "cookies: cookies" in snippet
 
 
+def test_capture_snippet_falls_back_to_server_mint():
+    """The SPA's localStorage token is short-lived and can be absent even
+    while the SSO cookie keeps the user signed in (the 2026-11-15 live
+    failure). The snippet must therefore fall back to the same-origin
+    anonymousLogin call — and prove a server-minted token is the account
+    (guest tokens mint fine too: zero stations) before sending."""
+    snippet = pandora_auth.capture_snippet()
+    assert "/api/v1/auth/anonymousLogin" in snippet
+    assert "credentials: \"include\"" in snippet
+    assert "/api/v1/station/getStations" in snippet
+    # a zero-station (guest) token must abort the send
+    assert "guest session" in snippet
+    # the localStorage scan must run first (it also carries the username)
+    assert snippet.index("localStorage") < snippet.index("anonymousLogin")
+
+
 def test_auth_status_reports_sso_cookie(monkeypatch):
     monkeypatch.setattr(pandora_auth, "load_state", lambda: _browser_state())
     assert pandora_auth.auth_status()["sso_cookie"] is True

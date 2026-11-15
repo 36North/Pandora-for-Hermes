@@ -94,10 +94,11 @@ CAPTURE_HOST = "127.0.0.1"
 CAPTURE_PORT = 18642
 CAPTURE_PATH = "/capture"
 CAPTURE_CONSOLE_SNIPPET = """\
-(() => {
+(async () => {
   // Hermes Pandora plugin: send your Pandora session to the local capture
-  // listener. Run in the browser console while signed in at pandora.com.
-  let token = "", username = "";
+  // listener. Run in the browser console on a SIGNED-IN pandora.com tab.
+  let token = "", username = "", fromStore = false;
+  // Fast path: the SPA's own cached token, if it happens to be there.
   for (let i = 0; i < localStorage.length; i++) {
     const key = localStorage.key(i);
     try {
@@ -106,12 +107,29 @@ CAPTURE_CONSOLE_SNIPPET = """\
       if (state && typeof state.loginAuthToken === "string" && state.loginAuthToken) {
         token = state.loginAuthToken;
         username = state.username || "";
+        fromStore = true;
         break;
       }
     } catch (e) { /* keep scanning */ }
   }
+  // Fallback: ask the server directly, same-origin, exactly like the web
+  // app's own bootstrap. The SPA's localStorage token is short-lived and can
+  // be absent even while the SSO cookie keeps you signed in — the SSO cookie
+  // is what makes this call return the account token instead of a guest one.
   if (!token) {
-    alert("No Pandora session token found. Make sure you are signed in at pandora.com, then re-run this snippet.");
+    try {
+      const res = await fetch("/api/v1/auth/anonymousLogin", {
+        method: "POST", credentials: "include",
+        headers: { "Content-Type": "application/json" }, body: "{}"
+      });
+      if (res.status === 200) {
+        const j = await res.json().catch(() => null);
+        if (j && typeof j.authToken === "string" && j.authToken) token = j.authToken;
+      }
+    } catch (e) { /* no token — reported below */ }
+  }
+  if (!token) {
+    alert("No Pandora session token found. Make sure pandora.com is showing signed-in in THIS browser (reload once, wait a few seconds, re-run). If you are signed in a different browser, run this snippet there instead.");
     return;
   }
   const csrf = ((document.cookie.match(/csrftoken=([^;]+)/) || [])[1]) || "";
@@ -119,10 +137,35 @@ CAPTURE_CONSOLE_SNIPPET = """\
   // long-lived SSO session cookie, not HttpOnly) that makes future renewals
   // passwordless, plus the PerimeterX/anti-bot cookies.
   const cookies = {};
-  for (const part of document.cookie.split(/;\\s*/)) {
-    const i = part.indexOf("=");
+  for (const part of document.cookie.split(";")) {
+    const p = part.trim();
+    const i = p.indexOf("=");
     if (i > 0) {
-      try { cookies[decodeURIComponent(part.slice(0, i))] = decodeURIComponent(part.slice(i + 1)); } catch (e) { }
+      try { cookies[decodeURIComponent(p.slice(0, i))] = decodeURIComponent(p.slice(i + 1)); } catch (e) { }
+    }
+  }
+  // A token minted here must be PROVEN to be the account: Pandora hands
+  // anonymous visitors a fully working guest listener, so a zero-station
+  // result means this browser is not signed in.
+  if (!fromStore) {
+    let stations = -1;
+    try {
+      const st = await fetch("/api/v1/station/getStations", {
+        method: "POST", credentials: "include",
+        headers: { "Content-Type": "application/json",
+                   "X-AuthToken": token,
+                   "X-CsrfToken": decodeURIComponent(csrf) },
+        body: "{}"
+      });
+      if (st.status === 200) {
+        const sj = await st.json().catch(() => null);
+        if (sj) stations = (typeof sj.totalStations === "number") ? sj.totalStations
+                         : (Array.isArray(sj.stations) ? sj.stations.length : -1);
+      }
+    } catch (e) { }
+    if (stations === 0) {
+      alert("This browser is NOT signed in to pandora.com (the server answered with a guest session: zero stations). Run this snippet in the browser where pandora.com shows your account.");
+      return;
     }
   }
   fetch("http://127.0.0.1:__PORT__/capture", {
