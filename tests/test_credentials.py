@@ -24,10 +24,23 @@ class _Writer:
 @pytest.fixture
 def env_writer(monkeypatch):
     import hermes_cli.config as config
+    from agent.vault_keychain import KeychainUnavailable
+
+    from pandora import pandora_keychain
 
     writer = _Writer()
     monkeypatch.setattr(config, "save_env_value", writer.save)
     monkeypatch.setattr(config, "remove_env_value", writer.remove)
+    # Force the .env path: on a dev machine with `keyring` installed the real
+    # OS backend is reachable and a test must never write to it.
+    def _no_keychain():
+        raise KeychainUnavailable("test: keyring not installed")
+
+    monkeypatch.setattr(pandora_keychain, "os_keyring", _no_keychain)
+    # Also block the explicit Windows-backend probe: under a clean
+    # PYTHONPATH the real backend works, and a test must never write to it.
+    monkeypatch.setattr(pandora_keychain, "_explicit_windows_backend", lambda: None)
+    monkeypatch.setattr(pandora_keychain, "_EXPLICIT_BACKEND", None)
     return writer
 
 

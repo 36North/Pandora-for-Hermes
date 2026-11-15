@@ -227,7 +227,8 @@ def _secret(name: str, default: str = "") -> str:
 def credential_source() -> str:
     """Where the saved password resolves from — never the value itself.
 
-    ``env`` = the profile's ``.env`` / process environment; a
+    ``keychain`` = the OS keychain entry written by ``pandora login``;
+    ``env`` = the profile's ``.env`` / process environment, a
     ``(from <source>)`` suffix names an external secret source; ``none`` =
     nothing resolvable.
     """
@@ -236,30 +237,72 @@ def credential_source() -> str:
     try:
         from agent.secret_scope import secret_source_label
 
-        return "env" + secret_source_label("PANDORA_PASSWORD")
+        label = secret_source_label("PANDORA_PASSWORD") or ""
     except Exception:
-        return "env"
+        label = ""
+    if "pandora_keychain" in label:
+        return "keychain"
+    return "env" + label
 
 
 def base_url() -> str:
     return (_secret("PANDORA_API_BASE_URL", DEFAULT_BASE_URL) or DEFAULT_BASE_URL).rstrip("/")
 
 
-def save_credentials(email: str, password: str) -> None:
-    """Persist credentials in the ACTIVE profile's Hermes secret store.
+def save_credentials(email: str, password: str, *, save_to: str = "auto") -> str:
+    """Persist credentials: the OS keychain when reachable, else this profile's ``.env``.
 
-    ``hermes_cli.config.save_env_value`` is Hermes's own ``.env`` writer (it
-    refreshes the secret-scope cache), so the values land exactly where
-    ``get_secret`` reads them. For all-profiles use, put the same values in
-    the managed env layer (``$HERMES_MANAGED_DIR/.env``) or an external
-    secret source instead — this function never touches another profile.
+    ``save_to`` decides where:
+
+    * ``auto`` (default) — the OS keychain (Windows Credential Manager /
+      macOS Keychain / Secret Service) via the optional ``keyring`` package;
+      falls back to the profile ``.env`` when the keychain is unreachable.
+    * ``keychain`` — keychain only; raises :class:`PandoraAuthError` when the
+      keychain is unreachable.
+    * ``env`` — the profile ``.env`` file only (the pre-keychain behavior).
+
+    A successful keychain write removes the plaintext ``.env`` lines, so the
+    password lives in exactly one place (PLAN.md §10). Returns ``"keychain"``
+    or ``"env"``. ``hermes_cli.config.save_env_value`` is Hermes's own
+    ``.env`` writer (it refreshes the secret-scope cache), so ``.env`` values
+    land exactly where ``get_secret`` reads them; this function never touches
+    another profile.
     """
+    mode = (save_to or "auto").strip().lower()
+    if mode not in {"auto", "keychain", "env"}:
+        raise PandoraAuthError(
+            f"Unknown save target {save_to!r}; use auto, keychain or env.",
+            code="pandora_bad_save_target")
+    if mode in {"auto", "keychain"} and email and password:
+        from . import pandora_keychain
+
+        if pandora_keychain.store_password(email, password):
+            from hermes_cli.config import remove_env_value
+
+            remove_env_value("PANDORA_PASSWORD")
+            remove_env_value("PANDORA_EMAIL")
+            return "keychain"
+        if mode == "keychain":
+            raise PandoraAuthError(
+                "The OS keychain is unreachable ("
+                + pandora_keychain.available()
+                + "), so the password was not stored. Install the keychain "
+                "extra (`keyring`) or use `--save-to env`.",
+                code="pandora_keychain_unavailable")
     from hermes_cli.config import save_env_value
 
     if email:
         save_env_value("PANDORA_EMAIL", email)
     if password:
         save_env_value("PANDORA_PASSWORD", password)
+    return "env"
+
+
+def keychain_entry(email: str) -> str:
+    """Human description of the OS keychain entry for *email* (never the value)."""
+    from . import pandora_keychain
+
+    return f"{pandora_keychain.SERVICE} / {pandora_keychain.entry_account(email)}"
 
 
 def forget_credentials(*, keep_email: bool = True) -> None:
@@ -700,7 +743,14 @@ def import_session(token: str, csrf_token: str = "", username: str = "",
 
 def logout(*, clear_credentials: bool = True) -> dict[str, Any]:
     previous = load_state()
+    email = str(previous.get("username") or "").strip() or _secret("PANDORA_EMAIL")
     clear_state()
     if clear_credentials:
         forget_credentials(keep_email=False)
+        if email:
+            # Best-effort: delete_password never raises. A locked/unreachable
+            # keychain leaves the entry for the next logout or the wipe script.
+            from . import pandora_keychain
+
+            pandora_keychain.delete_password(email)
     return {"logged_out": True, "previous_username": previous.get("username") or ""}

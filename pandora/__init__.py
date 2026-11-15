@@ -79,10 +79,33 @@ def _download_mpv_quietly() -> None:
         logger.warning("mpv auto-download failed: %s (run `hermes pandora setup`)", exc)
 
 
+def _register_keychain_source(ctx) -> None:
+    """Expose the OS-keychain password entry as a secret source.
+
+    ``ctx.register_secret_source`` is the public plugin seam (PLAN.md §10):
+    the registered source feeds the per-profile secret scope, so ``relogin``
+    and ``status`` resolve ``PANDORA_PASSWORD`` the same way for keychain and
+    ``.env`` installs — and a capture-only install simply yields nothing.
+    Guarded: hosts that predate the seam keep the ``.env`` fallback.
+    """
+    register_secret_source = getattr(ctx, "register_secret_source", None)
+    if register_secret_source is None:
+        logger.debug("secret-source registration not available; keychain reads skipped")
+        return
+    try:
+        from .pandora_keychain_source import PandoraKeychainSource
+        register_secret_source(PandoraKeychainSource())
+    except Exception:
+        # Duplicate registration on a rescan, or a broken keyring stack: the
+        # password path degrades to .env, never to a failed plugin load.
+        logger.debug("keychain secret source not registered", exc_info=True)
+
+
 def register(ctx) -> None:
     """Entry point called by the Hermes plugin loader."""
     register_tools(ctx)
     _register_skills(ctx)
+    _register_keychain_source(ctx)
     _prefetch_mpv()
     ctx.register_cli_command(
         name="pandora",

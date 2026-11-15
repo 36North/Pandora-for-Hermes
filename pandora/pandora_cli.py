@@ -179,6 +179,10 @@ def setup_parser(parser) -> None:  # noqa: ANN001 - argparse subparser
                        help="Never open a browser window during login")
     login.add_argument("--signup", action="store_true",
                        help="Open the Pandora sign-up page in your browser")
+    login.add_argument("--save-to", choices=("auto", "keychain", "env"), default="auto",
+                       help="Where to store the password: the OS keychain "
+                            "(default; falls back to .env when unreachable), "
+                            "keychain only, or the profile .env file only")
 
     capture = sub.add_parser(
         "capture",
@@ -278,8 +282,18 @@ def cmd_login(args) -> int:
             print("snippet it prints in the console of your signed-in pandora.com tab.")
         return 1
 
-    pandora_auth.save_credentials(email, password)
+    try:
+        saved_to = pandora_auth.save_credentials(
+            email, password, save_to=getattr(args, "save_to", "auto") or "auto")
+    except PandoraAuthError as exc:
+        print(f"\nSigned in, but the password was NOT stored: {exc}")
+        return 0
     print(f"Signed in as {state.get('username')}")
+    if saved_to == "keychain":
+        print(f"  Password stored in the OS keychain ({pandora_auth.keychain_entry(email)}),")
+        print("  so every Hermes profile of this OS user can renew without a password.")
+    else:
+        print("  Password saved in this profile's .env (PANDORA_EMAIL/PANDORA_PASSWORD).")
 
     # Smoke-test the session and report the tier's allowed search/collection types.
     _verify_session()
