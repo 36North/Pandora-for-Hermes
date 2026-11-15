@@ -460,7 +460,8 @@ def cmd_status(args) -> Optional[int]:
     status = pandora_auth.auth_status()
     if not status["logged_in"]:
         print("Pandora: not signed in.")
-        print("  Run `hermes pandora login` (a sign-up link is shown if you need an account).")
+        print("  Run `hermes pandora connect` (signs in through your browser, nothing")
+        print("  stored) — or `hermes pandora login` for the email + password fallback.")
         return 1
     print("Pandora: signed in")
     print(f"  Account:  {status['username']}")
