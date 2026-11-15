@@ -30,9 +30,10 @@ artwork, licence, description, disclosures — is in this file.
 2. **Add the catalog entry.** In the Hermes repo, copy the YAML below to
    `plugin-catalog/pandora.yaml`, replace `<sha>`, and open a PR. A maintainer
    reviews it (tier, description accuracy, disclosures).
-3. **Decide the two open review items** (rule 8 fallback, rule 11 keychain read —
-   see "Disclosures to keep accurate"). Neither fails the automated gate; both
-   are things a human reviewer reads.
+3. **Disclose the two review items** in the PR body (rule 8 cross-profile
+   fallback — kept deliberately; rule 11 keychain read — the supported path).
+   Both are decided; neither fails the automated gate, and both are things a
+   human reviewer reads. See "Disclosures to keep accurate".
 
 Do **not** commit `.env`, `auth.json`, `bin/mpv.exe` (~122 MB; the plugin
 downloads it) or `backups/`.
@@ -170,13 +171,29 @@ capabilities:
   The keychain entry is per-OS-user, so it is shared across profiles; the session
   in `auth.json` is per profile and self-heals via automatic re-login. The mpv
   binary stays shared in the launch home's plugin-data.
-- **Catalog rule 8 (desktop SDK surface).** `desktop/plugin.js` still retries
-  `window.hermesDesktop.api` when `ctx.rest` fails, and `plugins validate` flags
-  that as a raw bridge (warning, not a failure). Recommended: delete `rest()`'s
-  fallback and use `ctx.rest` alone — a 404 there is a profile/enablement problem,
-  not a transport one, and the fallback masks it. Trade-off: the fallback exists
-  for older hosts, so removing it raises the effective minimum Hermes version;
-  if you keep it, disclose it in the PR.
+- **Catalog rule 8 (desktop SDK surface) — kept deliberately, disclosed.**
+  `rest()` in `desktop/plugin.js` retries `window.hermesDesktop.api` when
+  `ctx.rest` fails with a 404/not-found, and `plugins validate` flags that as a
+  raw bridge (warning, not a failure). This is intentional cross-profile
+  support, not a workaround for a broken transport. The desktop bundle is
+  app-level (`<hermes-home>/desktop-plugins/pandora`, shared by every profile),
+  while the dashboard backend is per profile: on a gateway serving several
+  profiles, every profile other than the launch one runs its dashboard plugins
+  in its own plugin host, so `ctx.rest` is scoped to the active profile and 404s
+  when Pandora is installed only in the launch home. The fallback re-issues the
+  same path on the primary connection, so the chip keeps working when the user
+  switches profiles instead of showing "install here" in seven of eight.
+  `rest()` is the single funnel for all nine backend calls (`/state`,
+  `/stations`, `/search`, `/playlists`, `/devices`, the POST mutations,
+  `/station`, `/shutdown`), and the existing error handlers still turn an
+  unrecovered 404 into `notInstalledMessage(activeProfile)` — the banner appears
+  when no profile has Pandora at all. Hermes has no all-profiles install/enable
+  today: the shared `~/.hermes/plugins/` root makes the code visible to every
+  profile, but each still needs `plugins.enabled` in its own `config.yaml`, and
+  each non-launch profile still gets its own plugin host. The fallback is
+  therefore the only way one Pandora session can serve the whole app. It is not
+  a host-version issue. If a public seam for cross-profile plugin requests
+  lands, this fallback should be removed in favour of it.
 - **Catalog rule 9 (private core imports).** Session state is persisted in
   `auth.json` under `providers.pandora` via `hermes_cli.auth` (the same
   provider-state convention the official Spotify plugin uses; there is no public
