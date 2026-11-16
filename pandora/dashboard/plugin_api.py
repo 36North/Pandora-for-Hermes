@@ -38,6 +38,13 @@ _plan_cache: dict[str, Any] = {"at": 0.0, "value": None}
 _state_cache: dict[str, Any] = {"at": 0.0, "value": None}
 _device_warm = {"started": False}
 
+# mpv setup is user-requested only (catalog rule 3): the chip's "Set up audio"
+# button POSTs /setup, which runs the same verified download as the CLI.
+MPV_READY_TTL_SECONDS = 5.0
+_mpv_ready_cache: dict[str, Any] = {"at": 0.0, "value": False}
+_setup_lock = threading.Lock()
+_setup_state: dict[str, Any] = {"running": False, "done": False, "error": "", "log": []}
+
 PREMIUM_PREFIXES = {"TR": "on_demand", "AL": "on_demand", "PL": "playlists"}
 
 
@@ -273,6 +280,7 @@ def _state_now(force: bool = False) -> dict[str, Any]:
     else:
         state = _player().state()
         value = {"ok": True, "logged_in": True, **state, "plan": _plan_quiet()}
+    value["mpv_ready"] = _mpv_ready()
     _state_cache.update(at=time.monotonic(), value=value)
     return value
 
@@ -283,6 +291,97 @@ def _state_now(force: bool = False) -> dict[str, Any]:
 def get_state() -> dict[str, Any]:
     _warm_device_cache()
     return _state_now()
+
+
+# ── mpv setup: explicit consent, never automatic (catalog rule 3) ────────────
+
+def _mpv_module():
+    return _plugin_module("pandora_mpv")
+
+
+def _mpv_ready() -> bool:
+    """Is a usable mpv present? Cached briefly — the chip polls /state often."""
+    now = time.monotonic()
+    if now - _mpv_ready_cache["at"] < MPV_READY_TTL_SECONDS:
+        return bool(_mpv_ready_cache["value"])
+    ready = False
+    try:
+        if _mpv_module().mpv_path():
+            ready = True
+        else:
+            ready = bool(_plugin_module("pandora_player").find_mpv())
+    except Exception:
+        ready = False
+    _mpv_ready_cache.update(at=now, value=ready)
+    return ready
+
+
+def _setup_snapshot() -> dict[str, Any]:
+    with _setup_lock:
+        snapshot = dict(_setup_state)
+        snapshot["log"] = list(_setup_state["log"])[-12:]
+    return snapshot
+
+
+def _run_setup(module: Any) -> None:
+    """Worker behind POST /setup — the download `hermes pandora setup` runs."""
+    def note(message: str) -> None:
+        with _setup_lock:
+            _setup_state["log"].append(str(message))
+            del _setup_state["log"][:-40]
+        log.info("pandora mpv setup: %s", message)
+
+    try:
+        exe = module.download(log=note)
+    except Exception as exc:
+        with _setup_lock:
+            _setup_state.update(running=False, done=False, error=str(exc)[:400])
+        log.warning("pandora mpv setup failed: %s", exc)
+        return
+    with _setup_lock:
+        _setup_state.update(running=False, done=True, error="")
+    _mpv_ready_cache.update(at=0.0, value=False)
+    _state_cache.update(at=0.0, value=None)
+    note(f"Audio ready: {exe}")
+
+
+@router.get("/setup")
+def get_setup() -> dict[str, Any]:
+    """mpv availability plus the progress of a download the user asked for."""
+    return {"ok": True, "mpv_ready": _mpv_ready(), **_setup_snapshot()}
+
+
+@router.post("/setup")
+def post_setup() -> dict[str, Any]:
+    """Fetch the portable mpv — only ever reached from the chip's "Set up audio".
+
+    That click is the explicit consent catalog rule 3 asks for; nothing here runs
+    on plugin load or on playback. The download is the verified one behind
+    `hermes pandora setup`, in a worker thread so the request returns at once and
+    the chip polls GET /setup for progress.
+    """
+    try:
+        module = _mpv_module()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    if _mpv_ready():
+        return {"ok": True, "already": True, "mpv_ready": True, **_setup_snapshot()}
+    with _setup_lock:
+        starting = not _setup_state["running"]
+        if starting:
+            _setup_state.update(running=True, done=False, error="", log=[])
+    if not starting:
+        return {"ok": True, "already": True, "mpv_ready": False, **_setup_snapshot()}
+    try:
+        threading.Thread(target=_run_setup, args=(module,),
+                         name="pandora-mpv-setup", daemon=True).start()
+    except Exception as exc:
+        with _setup_lock:
+            _setup_state.update(running=False, done=False, error=str(exc)[:400])
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True, "started": True, "mpv_ready": False}
 
 
 def _merge_stations(recent: list[dict[str, Any]], collection: list[dict[str, Any]],

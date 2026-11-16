@@ -3,14 +3,18 @@
 The plugin no longer ships mpv inside the package (a 120 MB executable in a
 plugin is both a store-scan block and a slow clone). Instead:
 
-* ``hermes pandora setup`` downloads a portable build into
-  ``<launch home>/plugin-data/pandora/bin`` and verifies it, and
-* the player calls :func:`ensure_mpv` the first time it needs mpv, so ignoring
-  the setup step still works — it just downloads at that moment.
+* ``hermes pandora setup`` — or the desktop chip's "Set up audio" button —
+  downloads a portable build into ``<launch home>/plugin-data/pandora/bin``,
+  verifies it, and only then moves it into place, and
+* nothing is fetched until the user asks. Catalog rule 3 wants explicit consent
+  for a downloaded executable, so playback without mpv reports the setup step
+  instead of downloading in the background.
 
 ``PANDORA_MPV_PATH`` still wins when set (a system mpv is never downloaded
 over). ``PANDORA_MPV_URL`` points at the portable zip; ``PANDORA_MPV_SHA256``
-verifies it. ``PANDORA_MPV_AUTO_DOWNLOAD=0`` disables the automatic fetch.
+pins its checksum. ``PANDORA_MPV_AUTO_DOWNLOAD=1`` re-enables fetch-on-playback
+for unattended installs; ``PANDORA_MPV_ALLOW_UNVERIFIED=1`` accepts a custom
+build that publishes no checksum.
 """
 
 from __future__ import annotations
@@ -70,8 +74,26 @@ def download_url() -> str:
 
 
 def auto_download_enabled() -> bool:
-    return str(os.environ.get("PANDORA_MPV_AUTO_DOWNLOAD", "1")).strip().lower() not in {
+    """Opt-IN: an executable is never fetched unless the user asked for it.
+
+    Catalog rule 3 wants explicit consent, so the default is off. The user asks
+    with ``hermes pandora setup`` or the chip's "Set up audio" button (both call
+    :func:`download` directly). Setting ``PANDORA_MPV_AUTO_DOWNLOAD=1`` restores
+    the fetch-on-playback behaviour for unattended installs.
+    """
+    return os.environ.get("PANDORA_MPV_AUTO_DOWNLOAD", "0").strip().lower() not in {
         "0", "false", "no", "off"}
+
+
+def allow_unverified() -> bool:
+    """Explicit opt-in to run a build nobody published a checksum for.
+
+    Only reachable with a custom ``PANDORA_MPV_URL``: the default release is
+    pinned in code, so it is always verified. Off by default — an unverified
+    executable is the user's own risk, taken deliberately.
+    """
+    return os.environ.get("PANDORA_MPV_ALLOW_UNVERIFIED", "").strip().lower() in {
+        "1", "true", "yes", "on"}
 
 
 def _sha256(path: Path) -> str:
@@ -135,9 +157,19 @@ def _remote_size(url: str) -> str:
 
 
 def _expected_sha(url: str, sha_url: str = "", default_sha: str = "") -> str:
+    """The checksum a download must match, strongest source first.
+
+    ``PANDORA_MPV_SHA256`` (the user's pin) > the in-code pin for the default
+    release > a remote ``.sha256`` sidecar. A sidecar is served by whoever serves
+    the zip, so it must never override a pin we already trust; it is only a
+    convenience for a custom ``PANDORA_MPV_URL``. The pinned mpv release
+    publishes no sidecar at all, so the in-code pin is what verifies it.
+    """
     env = str(os.environ.get("PANDORA_MPV_SHA256", "") or "").strip().lower()
     if env:
         return env
+    if default_sha:
+        return str(default_sha).strip().lower()
     try:
         if sha_url:
             text = _github_get(sha_url, binary=True).decode("utf-8", "replace").strip().split()
@@ -148,7 +180,36 @@ def _expected_sha(url: str, sha_url: str = "", default_sha: str = "") -> str:
             return text[0].lower()
     except Exception:
         pass
-    return default_sha.lower()
+    return ""
+
+
+def _install_staged(staging: Path, target: Path, *,
+                    log: Callable[[str], None] = print) -> None:
+    """Move a verified build into place without a half-written bin directory.
+
+    Staging sits in the same parent, so the rename is same-volume and atomic.
+    An existing install is moved aside first and restored if the swap fails, so
+    a failed ``--force`` (mpv.exe held by a running player on Windows) leaves the
+    working build exactly as it was.
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not target.exists():
+        os.replace(staging, target)
+        return
+    aside = target.parent / f"{target.name}.old-{os.getpid()}"
+    shutil.rmtree(aside, ignore_errors=True)
+    os.replace(target, aside)
+    try:
+        os.replace(staging, target)
+    except OSError:
+        os.replace(aside, target)  # roll back: the previous build still works
+        raise
+    try:
+        shutil.rmtree(aside)
+    except OSError:
+        # A running mpv keeps its old files locked on Windows; the new build is
+        # already in place, so leave the old tree for the next setup to clear.
+        log(f"Previous build kept at {aside} (still in use); it is harmless.")
 
 
 def download(*, url: Optional[str] = None, force: bool = False,
@@ -167,6 +228,14 @@ def download(*, url: Optional[str] = None, force: bool = False,
     if mpv_path() and not force:
         log(f"mpv already installed: {mpv_path()}")
         return mpv_path()  # type: ignore[return-value]
+
+    expected = _expected_sha(
+        url, sha_url, DEFAULT_MPV_SHA256 if spec == DEFAULT_MPV_URL else "")
+    if not expected and not allow_unverified():
+        raise MpvSetupError(
+            "No SHA-256 is published for this mpv download, so it cannot be verified. "
+            "Set PANDORA_MPV_SHA256 to the checksum you expect, or set "
+            "PANDORA_MPV_ALLOW_UNVERIFIED=1 to accept an unverified build at your own risk.")
 
     target.mkdir(parents=True, exist_ok=True)
     log(f"Downloading mpv (~{_remote_size(url)}) from {url}")
@@ -195,8 +264,6 @@ def download(*, url: Optional[str] = None, force: bool = False,
             if not total:
                 log(f"  {done / (1024 * 1024):.1f} MB")
 
-        expected = _expected_sha(
-            url, sha_url, DEFAULT_MPV_SHA256 if spec == DEFAULT_MPV_URL else "")
         actual = _sha256(tmp_zip)
         if expected and actual != expected:
             raise MpvSetupError(
@@ -206,6 +273,11 @@ def download(*, url: Optional[str] = None, force: bool = False,
         else:
             log(f"SHA-256 (no published checksum to compare): {actual}")
 
+        # Extract beside the target and move the finished build into place, so a
+        # failed or interrupted install never leaves a half-written bin dir.
+        staging = target.parent / f"{target.name}.staging-{os.getpid()}"
+        shutil.rmtree(staging, ignore_errors=True)
+        staging.mkdir(parents=True, exist_ok=True)
         try:
             with zipfile.ZipFile(tmp_zip) as archive:
                 names = {Path(n).name for n in archive.namelist()}
@@ -220,19 +292,22 @@ def download(*, url: Optional[str] = None, force: bool = False,
                         continue
                     if name not in MPV_DOCS and Path(name).suffix.lower() not in MPV_COPY_SUFFIXES:
                         continue
-                    with archive.open(info) as src, (target / name).open("wb") as dst:
+                    with archive.open(info) as src, (staging / name).open("wb") as dst:
                         shutil.copyfileobj(src, dst)
 
             # The upstream zip carries no licence text; keep ours beside the binary.
             docs_source = Path(__file__).resolve().parent / "bin"
             for name in MPV_DOCS:
-                if not (target / name).is_file() and (docs_source / name).is_file():
-                    shutil.copy2(docs_source / name, target / name)
+                if not (staging / name).is_file() and (docs_source / name).is_file():
+                    shutil.copy2(docs_source / name, staging / name)
+            _install_staged(staging, target, log=log)
         except PermissionError as exc:
             raise MpvSetupError(
                 "mpv could not be replaced because a file is in use. Stop playback "
                 "(or close Hermes) and run `hermes pandora setup --force` again."
             ) from exc
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
     finally:
         tmp_zip.unlink(missing_ok=True)
 
@@ -246,11 +321,12 @@ def download(*, url: Optional[str] = None, force: bool = False,
 
 
 def ensure_mpv(*, log: Callable[[str], None] = print) -> Path:
-    """Return the portable mpv, downloading it if needed and allowed."""
+    """Return the portable mpv, downloading it only if the user opted in."""
     found = mpv_path()
     if found:
         return found
     if not auto_download_enabled():
         raise MpvSetupError(
-            "mpv is not installed. Run `hermes pandora setup` (or set PANDORA_MPV_PATH).")
+            "mpv is not installed. Click 'Set up audio' in the Pandora chip, run "
+            "`hermes pandora setup`, or set PANDORA_MPV_PATH to an existing mpv.")
     return download(log=log)

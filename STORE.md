@@ -55,8 +55,10 @@ description: >-
   output. Search for an artist or song to start a station (on-demand playback depends on the
   Pandora plan); albums and playlists appear only when the account's plan allows them. Also
   usable headless: the seven agent tools work from the CLI with no desktop app. Local playback
-  uses mpv, which is not bundled: `hermes pandora setup` downloads a SHA-256-verified official
-  portable build, or the plugin fetches it on first playback. Disclosure - sign-in uses your
+  uses mpv, which is not bundled: after installing, click "Set up audio" in the Pandora chip
+  (or run `hermes pandora setup`) — that downloads mpv, the audio engine the plugin streams
+  music through, as a SHA-256-verified official portable build (~27 MB, once per PC). Nothing
+  is downloaded until you ask. Disclosure - sign-in uses your
   own Pandora account email + password (`hermes pandora login`); the password is stored in the
   OS keychain (Windows Credential Manager on Windows, entry "Hermes pandora" / your account
   email, shared by every Hermes profile of that OS user) and read back from that same entry,
@@ -76,7 +78,8 @@ docs_url: https://github.com/36North/Pandora-for-Hermes#readme
 version: "0.5.2"
 title: Pandora for Hermes
 image: https://raw.githubusercontent.com/36North/Pandora-for-Hermes/<sha>/assets/card.jpg
-screenshots: []
+screenshots:
+  - https://raw.githubusercontent.com/36North/Pandora-for-Hermes/<sha>/assets/chip-store.jpg
 readme: true
 platforms:
   - windows
@@ -91,7 +94,7 @@ capabilities:
     - pandora_devices
   provides_hooks: []
   provides_middleware: []
-  # Empty on purpose: plugin.yaml declares NO requires_env. All seven PANDORA_*
+  # Empty on purpose: plugin.yaml declares NO requires_env. All eight PANDORA_*
   # variables are `optional_env` (the plugin works with none of them set), so
   # listing them here would misdeclare the plugin's requirements (rule 6).
   requires_env: []
@@ -206,25 +209,46 @@ capabilities:
   Read/clear go through the public helpers; the one write seam is
   `_provider_state_transaction` + `_save_provider_state_to_source`, which writes
   back to the store the state was read from and never touches `active_provider`.
-- **mpv is not bundled (catalog rule 17).** The package carries no executables;
-  `hermes pandora setup` (or the automatic first-play fetch) downloads the
-  **official upstream build** — `mpv-player/mpv` release `v0.42.0`, asset
-  `mpv-v0.42.0-x86_64-pc-windows-msvc.zip` — into
-  `<launch home>/plugin-data/pandora/bin`. `DEFAULT_MPV_SHA256` pins the archive
-  in code and is verified before extraction; `PANDORA_MPV_SHA256` overrides it and
-  `PANDORA_MPV_URL` / `PANDORA_MPV_PATH` remain the escape hatches. The
-  `github-release://owner/repo/tag/asset` form resolves the asset id through the
-  GitHub API, because the browser `/releases/download/...` URL 504'd during
-  testing while the API asset route served the file. mpv is GPLv2+ and the
-  upstream zip ships no licence text, so `LICENSE-GPL-2.0.txt` and
-  `NOTICE-third-party.txt` from `pandora/bin/` are copied beside the binary.
-  Extraction flattens archive entries to their basename, so there is no
-  path-traversal ("zip-slip") write. This is a runtime component fetch into
-  plugin-data, not a plugin self-updater (rule 3): no plugin file is rewritten.
-  Two hardening notes, neither a gate failure: `_expected_sha` prefers a remote
-  `.sha256` sidecar over the in-code pin even for the default URL, and a custom
-  `PANDORA_MPV_URL` with no published checksum is extracted after logging its
-  hash rather than verifying it.
+- **mpv is not bundled (catalog rule 17) and is fetched only on request (rule 3).**
+  The package carries no executables. Two doors run the same verified download:
+  the chip's **"Set up audio"** button (`POST /api/plugins/pandora/setup`) and
+  `hermes pandora setup`; both call `pandora_mpv.download()`. Nothing downloads on
+  plugin load or on playback — `PANDORA_MPV_AUTO_DOWNLOAD` defaults to **0** and the
+  load-time prefetch was removed. Playing without mpv reports the setup step
+  instead of fetching. The store card description and the README both say the step
+  is required and that it downloads mpv. Rule 3 clause by clause:
+  - *Explicit consent* — the download runs only from the button click or the CLI
+    command. Core has no post-install hook, so a store install cannot run setup on
+    the user's behalf; the chip button is the in-app door that keeps store users
+    out of a terminal.
+  - *Pinned source* — `DEFAULT_MPV_URL` is
+    `github-release://mpv-player/mpv/v0.42.0/mpv-v0.42.0-x86_64-pc-windows-msvc.zip`,
+    the **official upstream** asset, resolved by tag + asset name through the
+    GitHub API (the browser `/releases/download/...` URL 504'd during testing while
+    the API asset route served the file).
+  - *Integrity check* — `DEFAULT_MPV_SHA256` pins the archive in code and is verified
+    after download and **before** extraction. Precedence is `PANDORA_MPV_SHA256` >
+    the in-code pin > a remote `.sha256` sidecar, so a sidecar served by whoever
+    serves the zip can never override a pin we trust. The pinned release publishes
+    no sidecar at all (only a GPG `.zip.asc`), so the in-code pin is the effective
+    check. A custom `PANDORA_MPV_URL` with no published checksum is **refused before
+    any download** unless the user sets `PANDORA_MPV_SHA256` or explicitly opts in
+    with `PANDORA_MPV_ALLOW_UNVERIFIED=1`.
+  - *Atomic verified install* — the archive is extracted into `bin.staging-<pid>`
+    beside the target and moved into place with `os.replace` (same volume). An
+    existing build is moved aside first and restored if the swap fails, so a failed
+    `--force` (Windows holds a running `mpv.exe` locked) leaves the working build
+    intact. Only `.exe`/`.com`/`.dll` members and the two licence files are copied,
+    flattened to their basename — no path-traversal ("zip-slip") write.
+  - *No shell interpolation* — mpv is launched with an argument list
+    (`pandora_player.py:212 subprocess.Popen(args, …)`), never a shell string.
+  Destination is `<launch home>/plugin-data/pandora/bin` (~27 MB download, ~64 MB on
+  disk), shared by every profile, outside the plugin install dir so updates never
+  replace it. This is a runtime component fetch into plugin-data, not a plugin
+  self-updater: no plugin file is rewritten. `PANDORA_MPV_URL` / `PANDORA_MPV_PATH`
+  remain the escape hatches. mpv is GPLv2+ and the upstream zip ships no licence
+  text, so `LICENSE-GPL-2.0.txt` and `NOTICE-third-party.txt` from `pandora/bin/`
+  are copied beside the binary.
 - **Still shipping the old `bin/mpv.exe`?** Don't: the install scanner flags
   bundled executables as HIGH and blocks community installs without `--force`.
 
@@ -238,12 +262,15 @@ Commands actually executed against this tree, with their results:
 | Admission gate (CI-exact) | `hermes plugins validate --install-deps pandora` | exit 0, same 2 warnings — this is what `plugin-catalog-ci.yml` runs |
 | Payload scan (rule 17) | `python3 scripts/scan_plugin_payloads.py pandora` | exit 0, empty output — no unscannable payload |
 | Catalog entry schema | `python3 scripts/validate_plugin_catalog.py <entry>.yaml` | "OK: 1 file(s) valid" |
-| Test suite | `uv run --python 3.14 --with pytest --no-project python -m pytest tests -q -p no:cacheprovider` with the plugin env's site-packages on `PYTHONPATH` | exit 0 — **132 passed, 1 warning in 0.82s** |
+| Test suite | `uv run --python 3.14 --with pytest --no-project python -m pytest tests -q -p no:cacheprovider` with the plugin env's site-packages on `PYTHONPATH` | exit 0 — **164 passed, 1 warning in 0.98s** (132 pre-existing + 22 in `tests/test_mpv_setup.py` + 10 in `tests/test_setup_api.py`) |
+| mpv consent / integrity tests | `tests/test_mpv_setup.py` — 22 tests over `file://` archives, no network | cover: no download without consent, pin-over-sidecar precedence, unverified-URL refusal + `PANDORA_MPV_ALLOW_UNVERIFIED` opt-in, checksum mismatch, missing binary, atomic-failure leaves the old build intact |
+| Setup-route tests | `tests/test_setup_api.py` — 10 tests against the real FastAPI router (incl. `TestClient` over HTTP), download faked | cover: `GET /setup` idle shape, `POST /setup` starts one worker and a second click joins it, already-present mpv is a no-op, success invalidates the readiness/state caches, failure reported not raised, log capped at 40 / snapshot tail 12, 503 propagation, `mpv_ready` in `/state` |
+| Static scan of the diff | `git diff \| grep '^+'` for hardcoded secrets, `shell=True`/`os.system`, `eval(`/`exec(`, `pickle.loads` | 0 hits in each category |
 | Live credential location | `hermes -p tinker pandora status` | exit 0 — `Pandora: signed in`, `Auth: password`, `Renew: saved credentials`, `Creds: keychain`, `Player: idle` |
 | Keychain backend / entry | `keyring.get_keyring()`, `pandora_keychain.fetch_password(<account>)`, `pandora_auth.credential_source()` | `WinVaultKeyring`; entry present, length 9 (value never printed); label `Hermes pandora / <account>`; `credential_source() == "keychain"` |
 | Plaintext sweep | regex `^PANDORA_PASSWORD=\S` over the 9 live `.env` layers (launch home, managed, 7 profiles) | 0 hits; `auth.json` `providers.pandora` keys are `auth_token, auth_type, base_url, cookies, csrf_token, device_uuid, last_login, obtained_at, username` — no password |
 | Secret-source gate | `registry.apply_all({}, home, environ=env)` vs `env_loader.hydrate_profile_secret_sources(home)` | `apply_all` delivers `PANDORA_PASSWORD` (provenance `pandora_keychain`); hydration returns `{}` because the profile's `secrets:` config is `{}` |
-| Stale plaintext backups | scan `.env.bak*` under the launch home and every profile for a `PANDORA_PASSWORD=` line | 5 backups still contain one (outside the repo; see the review report) |
+| Stale plaintext backups | scan `.env.bak*` under the launch home and every profile for a `PANDORA_PASSWORD=` line | the five that held one were deleted under a guarded re-check; **1** backup remains (`.env.bak-20261111-230435`, 542 lines) with **0** `PANDORA_PASSWORD=` lines. None is tracked in the repo (all live outside it) |
 
 Interpreter note: `python3` on PATH here is 3.13.14, while the plugin
 environment is 3.14.9 and its `pydantic_core` binary is
@@ -252,5 +279,5 @@ that environment gives 9 spurious failures (4 in `test_dashboard_shutdown.py`,
 5 in `test_stations.py`), all the same
 `ImportError: cannot import name 'ArgsKwargs' from 'pydantic_core._pydantic_core'
 (unknown location)` — 123 passed, 9 failed. On the matching interpreter
-(`uv run --python 3.14`) the same suite is 132 passed. Match the interpreter to
+(`uv run --python 3.14`) the same suite is 164 passed. Match the interpreter to
 the environment's ABI tag before trusting a red suite.

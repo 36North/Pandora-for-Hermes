@@ -11,10 +11,11 @@ description: >
   output. Search an artist or song to start a station. Works on Free and Plus;
   on-demand songs, albums and playlists appear only when the account's plan
   allows them. Also usable headless: the seven agent tools work from the CLI with
-  no desktop app. Local playback needs mpv, which is not bundled: run
-  `hermes pandora setup` to download a checksum-verified portable build, or let
-  the plugin fetch it automatically the first time playback needs it. Set
-  PANDORA_MPV_PATH to use an mpv you already installed instead.
+  no desktop app. Local playback needs mpv, which is not bundled: click "Set up
+  audio" in the chip (or run `hermes pandora setup`) to download a
+  checksum-verified portable build from the official mpv release — nothing is
+  fetched until you ask. Set PANDORA_MPV_PATH to use an mpv you already installed
+  instead.
 requires_hermes: ">=0.21.6"
 provides_tools:
   - pandora_playback
@@ -43,14 +44,18 @@ optional_env:
     prompt: "mpv executable path"
     password: false
   - name: PANDORA_MPV_URL
-    description: "Portable mpv zip used by `hermes pandora setup` and the automatic first-play download (default: the official mpv-player/mpv v0.42.0 Windows build, SHA-256 pinned in code)"
+    description: "Portable mpv zip used by `hermes pandora setup` and the chip's 'Set up audio' button (default: the official mpv-player/mpv v0.42.0 Windows build, SHA-256 pinned in code)"
     prompt: "mpv portable zip URL"
     password: false
   - name: PANDORA_MPV_SHA256
-    description: "Expected SHA-256 of the mpv zip; checked after download when set (a sibling .sha256 file is used otherwise)"
+    description: "Expected SHA-256 of the mpv zip; wins over the in-code pin. For a custom URL with no pin, a sibling .sha256 file is used when unset"
     prompt: "mpv zip SHA-256"
     password: false
   - name: PANDORA_MPV_AUTO_DOWNLOAD
-    description: "Set to 0 to disable the automatic mpv download on first playback (use `hermes pandora setup` instead)"
+    description: "Set to 1 to let playback download mpv on demand. Off by default: use the chip's 'Set up audio' button or `hermes pandora setup`"
     prompt: "Auto-download mpv? (1/0)"
+    password: false
+  - name: PANDORA_MPV_ALLOW_UNVERIFIED
+    description: "Set to 1 to accept a custom PANDORA_MPV_URL that publishes no checksum, at your own risk. Off by default: an unverified download is refused unless this or PANDORA_MPV_SHA256 is set"
+    prompt: "Allow an unverified mpv download? (1/0)"
     password: false

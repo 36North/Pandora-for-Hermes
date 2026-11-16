@@ -203,8 +203,9 @@ class PandoraPlayer:
             except Exception as exc:
                 raise PlayerUnavailable(
                     "mpv is required for local playback but is not installed. "
-                    "Run `hermes pandora setup` to download a verified portable "
-                    f"build, or set PANDORA_MPV_PATH to an mpv executable. ({exc})")
+                    "Click 'Set up audio' in the Pandora chip (or run `hermes pandora "
+                    "setup`) to download a verified portable build, or set "
+                    f"PANDORA_MPV_PATH to an mpv executable. ({exc})")
         pipe = _ipc_path()
         args = _mpv_args(self._mpv_path, volume=self.volume, pipe=pipe)
         logger.info("Starting mpv: %s", " ".join(args))

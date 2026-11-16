@@ -50,35 +50,6 @@ def _cli_handle(args) -> int:
     return handle(args)
 
 
-def _prefetch_mpv() -> None:
-    """Fetch the portable mpv in the background when it is missing.
-
-    ``hermes pandora setup`` is the documented step; this covers the user who
-    skips it and starts playback right away. The download is shared by every
-    profile, so it runs once.
-    """
-    try:
-        from . import pandora_mpv
-        if pandora_mpv.mpv_path() or not pandora_mpv.auto_download_enabled():
-            return
-        from .pandora_player import find_mpv
-        if find_mpv():
-            return
-        import threading
-        threading.Thread(target=_download_mpv_quietly, name="pandora-mpv-prefetch",
-                         daemon=True).start()
-    except Exception:
-        logger.debug("mpv prefetch skipped", exc_info=True)
-
-
-def _download_mpv_quietly() -> None:
-    try:
-        from . import pandora_mpv
-        pandora_mpv.download(log=lambda msg: logger.info("mpv setup: %s", msg))
-    except Exception as exc:
-        logger.warning("mpv auto-download failed: %s (run `hermes pandora setup`)", exc)
-
-
 def _register_keychain_source(ctx) -> None:
     """Expose the OS-keychain password entry as a secret source.
 
@@ -110,7 +81,6 @@ def register(ctx) -> None:
     register_tools(ctx)
     _register_skills(ctx)
     _register_keychain_source(ctx)
-    _prefetch_mpv()
     ctx.register_cli_command(
         name="pandora",
         help="Pandora: sign in, check status, sign out, fetch mpv",

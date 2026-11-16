@@ -47,6 +47,7 @@ const CSS = `
 .pandora-progress { height: 3px; border-radius: 9999px; background: var(--ui-stroke-secondary); overflow: hidden; }
 .pandora-progress-fill { height: 100%; background: var(--ui-accent); border-radius: inherit; transition: width 0.5s linear; }
 .pandora-error { font-size: 0.6875rem; color: var(--ui-text-secondary); border-left: 2px solid var(--ui-accent); padding-left: 6px; }
+.pandora-setup { display: flex; flex-direction: column; gap: 6px; border-left: 2px solid var(--ui-accent); padding-left: 6px; }
 .pandora-muted { font-size: 0.6875rem; color: var(--ui-text-quaternary); }
 .pandora-vol { min-width: 26px; text-align: center; font-size: 0.6875rem; color: var(--ui-text-secondary); }
 .pandora-search { display: flex; align-items: center; gap: 4px; }
@@ -205,6 +206,7 @@ function PandoraMenu({ ctx, state, stateError, onClose }) {
   const [showOutput, setShowOutput] = useState(false)
   const [searchText, setSearchText] = useState('')
   const [searchFor, setSearchFor] = useState('')
+  const [setupBusy, setSetupBusy] = useState(false)
 
   const stations = useQuery({
     queryKey: ['pandora', 'stations'],
@@ -246,6 +248,16 @@ function PandoraMenu({ ctx, state, stateError, onClose }) {
     staleTime: 30000,
     retry: 1
   })
+  // mpv setup: polled only while the user asked for it, or while it is missing.
+  // The download itself is started by the button below — never automatically.
+  const setup = useQuery({
+    queryKey: ['pandora', 'setup'],
+    queryFn: () => rest(ctx, '/setup'),
+    enabled: setupBusy || state.mpv_ready === false,
+    refetchInterval: setupBusy ? 1500 : false,
+    staleTime: 1000,
+    retry: 1
+  })
 
   const call = async (path, body) => {
     setBusy(true)
@@ -280,6 +292,47 @@ function PandoraMenu({ ctx, state, stateError, onClose }) {
       setError(String(err && err.message ? err.message : err))
     } finally {
       setBusy(false)
+    }
+  }
+
+  const setupStatus = setup.data || {}
+  const setupRunning = !!setupStatus.running
+  const setupLine = (setupStatus.log && setupStatus.log.length)
+    ? setupStatus.log[setupStatus.log.length - 1] : ''
+
+  // The worker reports done/error through GET /setup; surface it and refresh the
+  // state envelope so the banner disappears once mpv is in place.
+  useEffect(() => {
+    if (!setupBusy) return
+    if (setupStatus.done) {
+      setSetupBusy(false)
+      queryClient.invalidateQueries({ queryKey: ['pandora', 'state'] })
+      queryClient.invalidateQueries({ queryKey: ['pandora', 'setup'] })
+    } else if (setupStatus.error) {
+      setSetupBusy(false)
+      setError(setupStatus.error)
+    }
+  }, [setupBusy, setupStatus.done, setupStatus.error])
+
+  const startSetup = async () => {
+    setSetupBusy(true)
+    setError('')
+    try {
+      const result = await rest(ctx, '/setup', { method: 'POST', body: {} })
+      if (result && result.ok === false) {
+        setSetupBusy(false)
+        setError(result.error || 'Could not start the audio setup.')
+        return
+      }
+      if (result && result.mpv_ready) {
+        setSetupBusy(false)
+        await queryClient.invalidateQueries({ queryKey: ['pandora', 'state'] })
+        return
+      }
+      await queryClient.invalidateQueries({ queryKey: ['pandora', 'setup'] })
+    } catch (err) {
+      setSetupBusy(false)
+      setError(String(err && err.message ? err.message : err))
     }
   }
 
@@ -336,6 +389,39 @@ function PandoraMenu({ ctx, state, stateError, onClose }) {
       jsx(TrackProgress, { state }),
       errorText
         ? jsx('div', { className: 'pandora-error', children: errorText })
+        : null,
+      // Shown only when the backend reports mpv missing: the click is the user's
+      // consent to download the audio engine (catalog rule 3).
+      (state.mpv_ready === false || setupBusy)
+        ? jsxs('div', {
+            className: 'pandora-setup',
+            'data-slot': 'pandora-setup',
+            children: [
+              jsx('div', {
+                className: 'pandora-muted',
+                children: 'Local playback needs the mpv audio engine. Setting it up downloads a verified portable build (~27 MB) once for this PC.'
+              }),
+              (setupBusy || setupRunning)
+                ? jsxs('div', {
+                    className: 'pandora-row',
+                    children: [
+                      jsx(GlyphSpinner, {}),
+                      jsx('span', { className: 'pandora-muted', children: setupLine || 'Downloading mpv…' })
+                    ]
+                  })
+                : (setupStatus.done
+                  ? jsx('div', { className: 'pandora-muted', children: 'Audio ready — pick a station to play.' })
+                  : jsx(Button, {
+                      type: 'button',
+                      variant: 'ghost',
+                      size: 'micro',
+                      disabled: busy,
+                      onClick: startSetup,
+                      children: 'Set up audio'
+                    })),
+              jsx('div', { className: 'pandora-muted', children: 'Or run: hermes pandora setup' })
+            ]
+          })
         : null,
       jsxs('div', {
         className: 'pandora-head',

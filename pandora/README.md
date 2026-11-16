@@ -12,7 +12,7 @@ But this plugin goes beyond desktop playback. Its seven built-in agent tools let
 
 Supports Pandora Free, Plus and Premium.
 
-Powered by mpv for local playback. The plugin can automatically download a verified portable build, or you can install it yourself using `hermes pandora setup`.
+Powered by mpv for local playback. mpv is **not bundled**: set it up once with the chip's **Set up audio** button (or `hermes pandora setup`) and the plugin downloads a checksum-verified portable build (~27 MB) from the official mpv release. Nothing is downloaded until you ask for it.
 
 > This plugin is unofficial and community-maintained. It is not affiliated with,
 > endorsed by, or supported by Pandora. It talks to Pandora through the same web
@@ -43,8 +43,12 @@ Plugins install **per profile**: the agent tools and the chip's backend exist on
 
 Install **Pandora** from **Capabilities → Plugins** in Hermes Desktop. The app installs the plugin into the profile it is running and adds the status-bar chip immediately.
 
+**Then set up audio — this step is required for local playback.** Open the Pandora chip and click **Set up audio**. That downloads mpv, the audio engine the plugin streams music through: a checksum-verified portable build (~27 MB download, ~64 MB on disk) from the official `mpv-player/mpv` release, installed once for this PC and shared by every profile. Nothing is downloaded until you click it. Cast-only use does not need it.
+
+No terminal is needed for that. The equivalent commands, if you prefer them:
+
 ```bash
-hermes -p <profile> pandora setup     # optional: pre-fetch the SHA-256-verified mpv build (shared across profiles)
+hermes -p <profile> pandora setup     # required for local playback: the same verified mpv download the chip's "Set up audio" button runs
 hermes -p <profile> pandora login     # sign in — the password goes to the OS keychain (Windows Credential Manager); nothing is written to .env
 ```
 
@@ -101,14 +105,17 @@ if you use either, follow up with the script to finish. Details:
 - A Pandora account (free signup is fine).
 - Hermes Agent **0.21.6 or newer**.
 - **mpv** for local playback. It is **not bundled** — a bundled executable trips
-  the installer's binary scan. Get it one of three ways:
-  - `hermes pandora setup` — downloads the **official** mpv build from
-    `mpv-player/mpv` (release `v0.42.0`, Windows x86_64), verifies the SHA-256
-    pinned in the code, and installs it into the plugin's data directory
-    (recommended);
-  - let the plugin fetch it automatically the first time playback needs it;
+  the installer's binary scan, and nothing is downloaded behind your back. Get it
+  one of three ways:
+  - the chip's **Set up audio** button, or `hermes pandora setup` — downloads the
+    **official** mpv build from `mpv-player/mpv` (release `v0.42.0`, Windows
+    x86_64), verifies the SHA-256 pinned in the code, and installs it into the
+    plugin's data directory (recommended; ~27 MB download, ~64 MB on disk, once
+    per PC);
   - point `PANDORA_MPV_PATH` at an mpv you already installed (or install
-    `shinchiro.mpv` with winget and leave the path unset — it is found on PATH).
+    `shinchiro.mpv` with winget and leave the path unset — it is found on PATH);
+  - set `PANDORA_MPV_AUTO_DOWNLOAD=1` to let playback fetch it on demand. Off by
+    default: an unattended download is not consent.
 - For casting: a Cast device on the **same LAN** — Nest Audio, Nest Hub, a Cast
   group, or anything the Google Home app can see.
 
@@ -318,7 +325,7 @@ reachable when it fires. Crons run with `skip_memory=True`.
 Uninstalling means removing everything the plugin left behind — the plugin
 from every profile, the saved session (`providers.pandora` in `auth.json`),
 the `PANDORA_*` values in `.env` and in the managed env layer,
-`plugin-data\pandora` (the mpv build, ~120 MB, plus diagnostics), the
+`plugin-data\pandora` (the mpv build, ~64 MB, plus diagnostics), the
 desktop half, and the plugin's registrations in each home's `config.yaml`.
 Close Hermes Desktop, stop the background gateway (`hermes gateway stop`, and
 `hermes -p <profile> gateway stop` for each profile with Pandora — closing the
@@ -375,9 +382,10 @@ is rebuilt (core behavior, the same for every plugin).
 | `PANDORA_EMAIL` / `PANDORA_PASSWORD` | Only relevant if you keep them in a file: by default `pandora login` stores the password in the **OS keychain** (Windows Credential Manager) and writes nothing to disk. The plugin never falls back to a file on its own — a plaintext `.env` entry appears only if you opt in with `--save-to env`, or you configure an external secret source; either way the values land in the **active profile's** secret scope. Put them in the managed env layer instead and every profile shares one login |
 | `PANDORA_API_BASE_URL` | Override the Pandora web API base (default `https://www.pandora.com`) |
 | `PANDORA_MPV_PATH` | Use this mpv; wins over the downloaded build |
-| `PANDORA_MPV_URL` | Portable mpv zip for `pandora setup` / first play (default: the official `mpv-player/mpv` v0.42.0 Windows build, SHA-256 pinned in code) |
-| `PANDORA_MPV_SHA256` | Expected zip hash; a sibling `.sha256` is used when unset |
-| `PANDORA_MPV_AUTO_DOWNLOAD` | `0` disables the first-play download (use `pandora setup`) |
+| `PANDORA_MPV_URL` | Portable mpv zip for `pandora setup` / the chip's **Set up audio** button (default: the official `mpv-player/mpv` v0.42.0 Windows build, SHA-256 pinned in code) |
+| `PANDORA_MPV_SHA256` | Expected zip hash. Wins over the in-code pin; for a custom URL with no pin, a sibling `.sha256` is used when unset |
+| `PANDORA_MPV_AUTO_DOWNLOAD` | `1` lets playback fetch mpv on demand. **Off by default** — use the chip's **Set up audio** button or `pandora setup` |
+| `PANDORA_MPV_ALLOW_UNVERIFIED` | `1` accepts a custom `PANDORA_MPV_URL` that publishes no checksum, at your own risk. Off by default: such a download is refused unless you set this or `PANDORA_MPV_SHA256` |
 
 ---
 
@@ -458,9 +466,12 @@ the next 401 and you never notice. If `hermes pandora status` shows
 `Creds: none`, no password is stored anywhere this profile can see — run
 `hermes pandora login` once and every later expiry is handled on its own.
 
-**"mpv is required for local playback"** — run `hermes pandora setup`, or set
-`PANDORA_MPV_PATH`. A failed download prints the URL and expected hash; override
-with `PANDORA_MPV_URL` / `PANDORA_MPV_SHA256`.
+**"mpv is required for local playback"** — click **Set up audio** in the chip, run
+`hermes pandora setup`, or set `PANDORA_MPV_PATH`. A failed download prints the URL
+and expected hash; override with `PANDORA_MPV_URL` / `PANDORA_MPV_SHA256`. A custom
+URL with no published checksum is refused until you set `PANDORA_MPV_SHA256` or opt
+in with `PANDORA_MPV_ALLOW_UNVERIFIED=1`. If a replace fails because mpv is running,
+the previous build is left intact — stop playback and set up again.
 
 **No Cast devices listed** — the devices must be on the same LAN and reachable
 over mDNS; make sure the speaker is awake and on the same Wi-Fi/VLAN. The list is
