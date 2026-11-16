@@ -9,7 +9,8 @@
 
     - providers.pandora   in each Hermes home's auth.json (the saved session)
     - PANDORA_* values    in each home's .env and in the managed env layer
-    - plugin-data\pandora (the downloaded mpv build, ~120 MB, plus diag.log)
+    - plugin-data\pandora (the downloaded mpv build, ~27 MB download / ~64 MB
+      on disk, plus diag.log)
     - desktop-plugins\pandora (the status-bar half; app level)
     - pandora entries   in each home's config.yaml (toolset/enable flags)
 
@@ -18,7 +19,11 @@
   accounts, reclaiming disk space, troubleshooting, or leaving no trace.
 
   It then uninstalls the plugin from every profile it finds. Every file it
-  edits is backed up beside the original as <file>.bak-<timestamp>.
+  edits is backed up beside the original as <file>.bak-<timestamp> for the
+  duration of the run, and those backups are pruned on success: an auth.json
+  backup still holds the Pandora session (auth_token, cookies, csrf_token) in
+  plaintext, so keeping it would defeat the wipe. A failed run keeps its
+  backups so the edits can be undone.
 
 .PARAMETER Yes
   Skip the confirmation prompt.
@@ -42,8 +47,10 @@
   profile with Pandora): closing the window leaves the gateway and its plugin
   host running, and they keep plugin files open. The script names any such
   process in its pre-flight warning. Anything still locked is parked in
-  <home>\cache\plugin-pending-delete and deleted at the next gateway start, so
-  a reinstall does not trip over a leftover `plugins\pandora` directory. It
+  <home>\cache\plugin-pending-delete so a reinstall does not trip over a
+  leftover `plugins\pandora` directory. The script sweeps those parks itself:
+  core's startup sweep reads only the gateway's own home, so on a multiplexed
+  root-home gateway the per-profile parks would otherwise accumulate. It
   also stops the plugin's own mpv (by its path under
   plugin-data\pandora\bin) before deleting; if PANDORA_MPV_PATH points at a
   different mpv, stop that player first. The script is safe to re-run.
@@ -71,6 +78,22 @@ if (-not (Test-Path -LiteralPath $root)) { throw "Hermes home not found: $root" 
 # A Hermes-spawned terminal points HERMES_HOME at one profile; clear it so the
 # bare `hermes` calls below mean the global profile, as they should here.
 Remove-Item Env:HERMES_HOME -ErrorAction SilentlyContinue
+
+# Which home does the running gateway actually sweep? Core's
+# sweep_pending_plugin_deletes() reads get_hermes_home()/cache/plugin-pending-delete
+# once at gateway startup. When one multiplexed gateway serves every profile
+# from the ROOT home, parks under profiles\<p>\cache are never collected, so
+# "deleted at the next gateway start" is only true for the gateway's own home.
+$gatewayHome = $null
+$gatewayPidFile = Join-Path $root 'gateway.pid'
+if (Test-Path -LiteralPath $gatewayPidFile) {
+  try {
+    $gpid = Get-Content -LiteralPath $gatewayPidFile -Raw | ConvertFrom-Json
+    if ($gpid.PSObject.Properties['hermes_home'] -and $gpid.hermes_home) {
+      $gatewayHome = [string]$gpid.hermes_home
+    }
+  } catch { }
+}
 
 # ---------------------------------------------------------------------------
 # Copy-out bootstrap.
@@ -149,7 +172,8 @@ if ($holders.Count -gt 0) {
   Write-Host '         close the app and stop the background gateway:' -ForegroundColor Yellow
   Write-Host '           hermes gateway stop                  (default home)' -ForegroundColor Yellow
   Write-Host '           hermes -p <profile> gateway stop     (each profile with Pandora)' -ForegroundColor Yellow
-  Write-Host '         Anything still locked is parked and removed at the next gateway start.' -ForegroundColor Yellow
+  Write-Host '         Anything still locked is parked out of plugins\; this script sweeps' -ForegroundColor Yellow
+  Write-Host '         those parks itself, including the per-profile ones core never reaches.' -ForegroundColor Yellow
 }
 
 $homes = @($root)
@@ -240,6 +264,76 @@ function Strip-ConfigRefs([string]$path) {
   Write-Host ("  scrubbed {0} pandora reference(s) from {1}" -f $removed, $path)
 }
 
+# Does this home actually have Pandora? Probed BEFORE the credential scrub
+# below removes the install record, so the CLI fan-out can skip homes that
+# never had the plugin. Every `hermes` invocation pays prepare_launch
+# (venv_is_current -> on a stale stamp a full dependency sync and a relaunch
+# into another interpreter), so a blind call per home is minutes of silent
+# no-ops.
+function Test-PandoraPresent([string]$homePath) {
+  if (Test-Path -LiteralPath (Join-Path $homePath 'plugins\pandora')) { return $true }
+  $meta = Join-Path $homePath 'plugins\.install-metadata.json'
+  if (Test-Path -LiteralPath $meta) {
+    try {
+      $j = Get-Content -LiteralPath $meta -Raw | ConvertFrom-Json
+      if ($j.PSObject.Properties['pandora']) { return $true }
+    } catch { }
+  }
+  $cfg = Join-Path $homePath 'config.yaml'
+  if (Test-Path -LiteralPath $cfg) {
+    $scope = ''
+    foreach ($line in @(Get-Content -LiteralPath $cfg -ErrorAction SilentlyContinue)) {
+      if ($line -match '^([A-Za-z_][A-Za-z0-9_-]*):\s*(#.*)?$') { $scope = $Matches[1] }
+      if ($scope -in @('known_plugin_toolsets', 'plugins', 'tools') -and
+          $line -match '^\s*-\s*("pandora"|pandora)\s*(#.*)?$') { return $true }
+    }
+  }
+  return $false
+}
+
+# True only when this home is the one the running gateway sweeps at startup.
+function Test-SweptByGateway([string]$homePath) {
+  if (-not $gatewayHome) { return $false }
+  try {
+    $a = [System.IO.Path]::GetFullPath($homePath).TrimEnd('\')
+    $b = [System.IO.Path]::GetFullPath($gatewayHome).TrimEnd('\')
+    return ($a -ieq $b)
+  } catch { return $false }
+}
+
+# The backups this wipe creates, across every home. They are a rollback aid
+# DURING the run, but auth.json.bak-* retains providers.pandora (auth_token,
+# cookies, csrf_token) in plaintext, so a "full" wipe that leaves them behind
+# has not removed the secret. Only the exact basenames this script backs up are
+# considered - unrelated .bak files are never touched.
+function Get-WipeBackups {
+  $names = @('auth.json', 'config.yaml', '.env', '.install-metadata.json')
+  $out = @()
+  foreach ($h in $everyDir) {
+    foreach ($sub in @('', 'plugins', 'managed')) {
+      $dir = if ($sub) { Join-Path $h $sub } else { $h }
+      if (-not (Test-Path -LiteralPath $dir)) { continue }
+      foreach ($f in @(Get-ChildItem -LiteralPath $dir -Force -File -ErrorAction SilentlyContinue)) {
+        foreach ($bn in $names) {
+          if ($f.Name -like "$bn.bak-*") { $out += $f; break }
+        }
+      }
+    }
+  }
+  return $out
+}
+
+# Snapshot the CLI targets now, before Strip-InstallRecord removes the record.
+$cliTargets = @()
+foreach ($h in @($homes | Where-Object { $_ -ne $legacy })) {
+  if (Test-PandoraPresent $h) {
+    $cliTargets += [pscustomobject]@{
+      Label   = $(if ($h -eq $root) { 'global' } else { Split-Path $h -Leaf })
+      Profile = $(if ($h -eq $root) { $null } else { Split-Path $h -Leaf })
+    }
+  }
+}
+
 foreach ($h in $homes) {
   $label = if ($h -eq $root) { 'global' } else { Split-Path $h -Leaf }
   Write-Host "[$label]"
@@ -318,17 +412,33 @@ $savedEap = $ErrorActionPreference
 $ErrorActionPreference = 'SilentlyContinue'   # a home without the plugin must not stop the run
 try {
   if ($DryRun) {
-    Write-Host '  would uninstall the plugin from every home it is installed in'
+    if ($cliTargets.Count -eq 0) {
+      Write-Host '  would uninstall: Pandora is not present in any home'
+    } else {
+      foreach ($t in $cliTargets) { Write-Host ("  would uninstall from {0}" -f $t.Label) }
+    }
   } elseif ($hermesExe) {
     # Exit code 1 with "No plugin named ..." (or the older "not installed")
     # just means that home never had the plugin: an expected no-op, not a
     # failure. Only count real errors.
     $cliFailed = 0
-    $report = & hermes plugins remove pandora 2>&1 | Out-String
-    if ($LASTEXITCODE -ne 0 -and $report -notmatch 'No plugin named|not installed') { $cliFailed++ }
-    foreach ($h in @($homes | Where-Object { $_ -ne $root -and $_ -ne $legacy })) {
-      $report = & hermes -p (Split-Path $h -Leaf) plugins remove pandora 2>&1 | Out-String
-      if ($LASTEXITCODE -ne 0 -and $report -notmatch 'No plugin named|not installed') { $cliFailed++ }
+    if ($cliTargets.Count -eq 0) {
+      Write-Host '  Pandora is not present in any home - nothing to uninstall'
+    } else {
+      Write-Host ("  uninstalling from {0} home(s); each call can take a minute if Hermes re-syncs dependencies" -f $cliTargets.Count)
+      foreach ($t in $cliTargets) {
+        # Named progress plus streamed output. `| Out-String` buffers every
+        # byte until the process exits, so this phase printed nothing for
+        # minutes and read as a hang at "deleting plugins\pandora".
+        Write-Host ("  removing from {0}..." -f $t.Label)
+        if ($t.Profile) {
+          & hermes -p $t.Profile plugins remove pandora 2>&1 | Tee-Object -Variable cliOut | Out-Host
+        } else {
+          & hermes plugins remove pandora 2>&1 | Tee-Object -Variable cliOut | Out-Host
+        }
+        $report = ($cliOut | Out-String)
+        if ($LASTEXITCODE -ne 0 -and $report -notmatch 'No plugin named|not installed') { $cliFailed++ }
+      }
     }
     if ($cliFailed -eq 0) {
       Write-Host '  plugin removed from every home it was installed in'
@@ -376,13 +486,64 @@ foreach ($h in $everyDir) {
       } catch { }
     }
     if ($parked) {
-      Write-Host '    it will be deleted at the next gateway start' -ForegroundColor Yellow
+      if (Test-SweptByGateway $h) {
+        Write-Host '    it will be deleted at the next gateway start' -ForegroundColor Yellow
+      } else {
+        Write-Host '    inert leftover: the running gateway sweeps only its own home, so' -ForegroundColor Yellow
+        Write-Host '    re-run this script (or delete it by hand) once nothing holds it' -ForegroundColor Yellow
+      }
       $deferred += $tree
     } else {
       Write-Warning "could not remove $tree - close Hermes, then re-run this script"
       $failed += $tree
     }
   }
+}
+
+# Sweep each home's pending-delete area ourselves. Core's
+# sweep_pending_plugin_deletes() reads only the gateway's OWN home, so on a
+# multiplexed root-home gateway the parks under profiles\<p>\cache are never
+# collected (observed 2026-11-15: 8 parks / 805K dating back two days beside an
+# empty root park dir, still present after a gateway restart). Only
+# pandora-shaped entries are touched - another plugin's parks are left alone.
+$swept = 0
+$parkLeft = @()
+foreach ($h in $everyDir) {
+  $cache = Join-Path $h 'cache\plugin-pending-delete'
+  if (-not (Test-Path -LiteralPath $cache)) { continue }
+  $entries = @(Get-ChildItem -LiteralPath $cache -Force -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -like 'pandora-*' -or $_.Name -like '*-pandora.path' })
+  foreach ($e in $entries) {
+    if ($e.Name -like '*-pandora.path') {
+      # The note names a tree that could not even be renamed out of plugins\.
+      $target = ''
+      try { $target = (Get-Content -LiteralPath $e.FullName -Raw).Trim() } catch { }
+      if ($DryRun) { Write-Host "  would clear the deferred note $($e.FullName)"; continue }
+      if ($target -and (Test-Path -LiteralPath $target)) {
+        try { Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction Stop } catch { }
+      }
+      if ($target -and (Test-Path -LiteralPath $target)) { $parkLeft += $target; continue }
+      try {
+        Remove-Item -LiteralPath $e.FullName -Force -ErrorAction Stop
+        Write-Host "  cleared the deferred note $($e.FullName)"
+        $swept++
+      } catch { $parkLeft += $e.FullName }
+      continue
+    }
+    if ($DryRun) { Write-Host "  would sweep parked leftover $($e.FullName)"; continue }
+    try {
+      Remove-Item -LiteralPath $e.FullName -Recurse -Force -ErrorAction Stop
+      Write-Host "  swept parked leftover $($e.FullName)"
+      $swept++
+    } catch { $parkLeft += $e.FullName }
+  }
+}
+if (-not $DryRun -and $swept -gt 0) {
+  Write-Host ("  swept {0} parked leftover(s) the gateway's startup sweep would not reach" -f $swept)
+}
+if ($parkLeft.Count -gt 0) {
+  Write-Warning ("{0} parked leftover(s) are still locked. They are inert (no manifest, outside plugins\) and safe to delete by hand:" -f $parkLeft.Count)
+  foreach ($p in $parkLeft) { Write-Warning "  $p" }
 }
 
 # Post-phase: scrub the config flags the CLI cannot remove, so a reinstall
@@ -394,15 +555,20 @@ foreach ($h in $everyDir) {
 
 Write-Host ''
 if ($DryRun) {
+  $wouldPrune = @(Get-WipeBackups)
+  if ($wouldPrune.Count -gt 0) {
+    Write-Host ("  would prune {0} backup file(s) left by earlier wipes" -f $wouldPrune.Count)
+    Write-Host '    (auth.json backups hold the Pandora session in plaintext)'
+  }
   Write-Host 'Dry run: nothing was changed.' -ForegroundColor Yellow
   if (-not $Yes -and $Host.Name -eq 'ConsoleHost') { Read-Host 'Press Enter to close' }
   exit 0
 }
 
-# Success means nothing Pandora-shaped is left in a plugins\ directory. A tree
-# that was parked out of plugins\ still counts (the gateway deletes it at the
-# next start); a tree that is still there does not - report it, and leave the
-# copy-out script in place so "close Hermes and re-run" is actually possible.
+# Success means nothing Pandora-shaped is left in a plugins\ directory. Trees
+# parked out of plugins\ were swept above, so they no longer count against
+# success; a tree still in plugins\ does - report it, and leave the copy-out
+# script in place so "close Hermes and re-run" is actually possible.
 $stillThere = @($everyDir | ForEach-Object { Join-Path $_ 'plugins\pandora' } |
   Where-Object { Test-Path -LiteralPath $_ })
 if ($stillThere.Count -gt 0) {
@@ -421,8 +587,26 @@ if ($stillThere.Count -gt 0) {
 
 Write-Host 'Done. Close and reopen Hermes Desktop; a reinstall now starts signed out.' -ForegroundColor Green
 if ($deferred.Count -gt 0) {
-  Write-Host ("  ({0} parked tree(s) will be deleted at the next Hermes start)" -f $deferred.Count) -ForegroundColor Yellow
+  Write-Host ("  ({0} tree(s) parked out of plugins\; the notes above say whether a" -f $deferred.Count) -ForegroundColor Yellow
+  Write-Host '   gateway start will collect them or a re-run is needed)' -ForegroundColor Yellow
 }
+# Prune the backups now that the wipe succeeded. A FAILED run never reaches this
+# (the exit-1 path above returns first), so its backups survive for recovery.
+$pruned = 0
+$pruneFailed = @()
+foreach ($f in @(Get-WipeBackups)) {
+  try {
+    Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop
+    $pruned++
+  } catch { $pruneFailed += $f.FullName }
+}
+if ($pruned -gt 0) {
+  Write-Host ("  pruned {0} backup file(s); auth.json backups held the session in plaintext" -f $pruned)
+}
+foreach ($p in $pruneFailed) {
+  Write-Warning "could not prune backup (delete it by hand): $p"
+}
+
 # Remove the copy-out workspace on success: the directory the bootstrap created
 # (env var), or - when a user re-ran the printed copy directly - the
 # pandora-wipe-* folder this very script lives in. On failure both are kept so
