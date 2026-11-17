@@ -1,48 +1,33 @@
-"""``hermes pandora login|capture|import-session|status|logout|setup``.
+"""``hermes pandora login|status|logout|setup``.
 
-``login`` is the primary sign-in: email + password against pandora.com's
-web login endpoint. On success the password is stored in the OS keychain
-(Windows Credential Manager on Windows, entry ``Hermes pandora`` / account
-email — shared by every Hermes profile of the OS user) via the ``keyring``
-package, so 401s re-login transparently. The keychain is the only default:
-when it is unreachable the password is NOT stored (a plaintext ``.env``
-write happens only on the explicit ``--save-to env`` opt-in; ``auto`` and
-``keychain`` both refuse instead). Below the
-email/password prompts the CLI shows a "No account? Sign up" line with a
-clickable hyperlink (OSC 8, plus the bare URL as a fallback). The browser
-is only opened when the caller asks for it (``--signup``), never on a plain
-login.
+``login`` is the sign-in: email + password against pandora.com's web login
+endpoint. On success the password is stored in the OS keychain (Windows
+Credential Manager on Windows, entry ``Hermes pandora`` / account email —
+shared by every Hermes profile of the OS user) via the ``keyring`` package,
+so 401s re-login transparently. The keychain is the ONLY store: when it is
+unreachable the password is NOT stored and the CLI says so (the session
+still works until the token lapses). The plugin never writes a plaintext
+``.env`` password; a user who wants one sets ``PANDORA_PASSWORD`` themselves.
+Below the email/password prompts the CLI shows a "No account? Sign up" line
+with a clickable hyperlink (OSC 8, plus the bare URL as a fallback). The
+browser is only opened when the caller asks for it (``--signup``), never on
+a plain login.
 
-``capture`` and ``import-session`` are the browser fallback for when
-Pandora's PerimeterX bot protection blocks scripted logins (HTTP 403):
-``capture`` starts a loopback listener (127.0.0.1:18642) and prints a
-browser-console snippet that a signed-in pandora.com tab can run to hand
-the session token over; ``import-session`` stores the same values by hand.
+The plugin signs in only with the user's own credentials. It does not bypass
+Pandora's PerimeterX bot protection: when a scripted login is blocked (HTTP
+403) the error tells the user to wait and retry, or use the official app.
 """
 
 from __future__ import annotations
 
-import http.server
-import json
 import logging
-import queue
-import socketserver
 import sys
-import threading
 import webbrowser
 from getpass import getpass
-from typing import Any, Optional
+from typing import Optional
 
 from . import pandora_auth
-from .pandora_auth import (
-    CAPTURE_HOST,
-    CAPTURE_PORT,
-    CAPTURE_PATH,
-    PandoraAuthError,
-    SIGNIN_URL,
-    SIGNUP_URL,
-    capture_snippet,
-)
+from .pandora_auth import PandoraAuthError, SIGNIN_URL, SIGNUP_URL
 
 logger = logging.getLogger(__name__)
 
@@ -67,15 +52,6 @@ def _open_signup() -> None:
         print(f"Opened the Pandora sign-up page in your browser: {SIGNUP_URL}\n")
 
 
-def _open_signin() -> None:
-    try:
-        opened = webbrowser.open(SIGNIN_URL)
-    except Exception:
-        opened = False
-    if opened:
-        print(f"Opened the Pandora sign-in page in your browser: {SIGNIN_URL}\n")
-
-
 def _verify_session() -> None:
     """Best-effort: hit the listener template to prove the session works, and
     report the tier's allowed search/collection types."""
@@ -95,69 +71,6 @@ def _verify_session() -> None:
         print("  If playback tools fail with 401, run `hermes pandora login` again.")
 
 
-def _open_status_page() -> None:
-    try:
-        webbrowser.open("https://www.pandora.com/account")
-    except Exception:
-        pass
-
-
-# ── capture listener (browser fallback) ─────────────────────────────────────
-
-class _CaptureHandler(http.server.BaseHTTPRequestHandler):
-    """Loopback-only: receives one POST with {auth_token, csrf_token, username}."""
-
-    server_version = "HermesPandoraCapture/1.0"
-    inbox: "queue.Queue[dict[str, Any]]" = queue.Queue()
-
-    def _cors(self) -> None:
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        # Chrome >=136 sends a Private Network Access preflight for
-        # public-page -> loopback fetches (the console snippet) and blocks the
-        # POST unless this header is present.
-        self.send_header("Access-Control-Allow-Private-Network", "true")
-
-    def do_OPTIONS(self) -> None:
-        self.send_response(204)
-        self._cors()
-        self.end_headers()
-
-    def do_POST(self) -> None:
-        length = int(self.headers.get("Content-Length") or 0)
-        raw = self.rfile.read(length) if length else b"{}"
-        try:
-            payload = json.loads(raw.decode("utf-8", "replace") or "{}")
-        except Exception:
-            payload = {}
-        if not isinstance(payload, dict):
-            payload = {}
-        self.send_response(200)
-        self._cors()
-        self.send_header("Content-Type", "text/plain")
-        self.end_headers()
-        self.wfile.write(b"Session captured")
-        self.inbox.put(payload)
-
-    def log_message(self, *args: Any) -> None:  # keep the terminal clean
-        pass
-
-
-def _run_capture_listener(port: int, inbox: "queue.Queue[dict[str, Any]]") -> None:
-    handler = type("Handler", (_CaptureHandler,), {"inbox": inbox})
-
-    class Server(socketserver.ThreadingTCPServer):
-        allow_reuse_address = True
-        daemon_threads = True
-
-    server = Server((CAPTURE_HOST, port), handler)
-    try:
-        server.serve_forever()
-    finally:
-        server.server_close()
-
-
 # ── argparse wiring ─────────────────────────────────────────────────────────
 
 def setup_parser(parser) -> None:  # noqa: ANN001 - argparse subparser
@@ -170,38 +83,8 @@ def setup_parser(parser) -> None:  # noqa: ANN001 - argparse subparser
                        help="Never open a browser window during login")
     login.add_argument("--signup", action="store_true",
                        help="Open the Pandora sign-up page in your browser")
-    login.add_argument("--save-to", choices=("auto", "keychain", "env"), default="auto",
-                       help="Where to store the password: the OS keychain "
-                            "(default; refuses instead of writing a plaintext "
-                            "password when unreachable), same as keychain, or "
-                            "the profile .env file (explicit plaintext opt-in)")
 
-    capture = sub.add_parser(
-        "capture",
-        help="Receive a Pandora session from your signed-in browser (PerimeterX fallback)")
-    capture.add_argument("--port", type=int, default=CAPTURE_PORT,
-                         help=f"Loopback port to listen on (default {CAPTURE_PORT})")
-    capture.add_argument("--wait", type=int, default=600,
-                         help="Seconds to wait for the browser to send the session (default 600)")
-    capture.add_argument("--no-browser", action="store_true",
-                         help="Do not open the pandora.com sign-in page")
-
-    import_session = sub.add_parser(
-        "import-session",
-        help="Store a Pandora session token obtained in the browser (PerimeterX fallback)")
-    import_session.add_argument("--token", default="",
-                                help="Pandora auth token (loginAuthToken from devtools)")
-    import_session.add_argument("--csrf", default="",
-                                help="csrftoken cookie value (optional but recommended)")
-    import_session.add_argument("--username", default="",
-                                help="Account email/username for display (optional)")
-    import_session.add_argument("--cookie", action="append", default=[],
-                                metavar="NAME=VALUE",
-                                help="Extra cookie to store, repeatable (e.g. a "
-                                     "PerimeterX/anti-bot cookie copied from "
-                                     "devtools → Network → Cookies)")
-
-    status = sub.add_parser("status", help="Show Pandora login and player status")
+    sub.add_parser("status", help="Show Pandora login and player status")
 
     setup = sub.add_parser(
         "setup",
@@ -275,133 +158,23 @@ def cmd_login(args) -> int:
     except PandoraAuthError as exc:
         print(f"\nLogin failed: {exc}")
         if "perimeterx" in str(exc).lower() or "blocked" in str(exc).lower():
-            print("\nBrowser fallback: run `hermes pandora capture`, then execute the")
-            print("snippet it prints in the console of your signed-in pandora.com tab.")
+            print("\nPandora's bot protection blocked this attempt. Wait a few minutes")
+            print("and run `hermes pandora login` again, or use the official Pandora app.")
         return 1
 
     try:
-        saved_to = pandora_auth.save_credentials(
-            email, password, save_to=getattr(args, "save_to", "auto") or "auto")
+        pandora_auth.save_credentials(email, password)
     except PandoraAuthError as exc:
         print(f"\nSigned in, but the password was NOT stored: {exc}")
         return 0
     print(f"Signed in as {state.get('username')}")
-    if saved_to == "keychain":
-        print(f"  Password stored in the OS keychain ({pandora_auth.keychain_entry(email)}),")
-        print("  so every Hermes profile of this OS user can renew without a password.")
-    else:
-        print("  Password saved as PLAINTEXT in this profile's .env (--save-to env):")
-        print("  PANDORA_EMAIL / PANDORA_PASSWORD.")
+    print(f"  Password stored in the OS keychain ({pandora_auth.keychain_entry(email)}),")
+    print("  so every Hermes profile of this OS user can renew without a password.")
 
     # Smoke-test the session and report the tier's allowed search/collection types.
     _verify_session()
 
-    print(f"  Session stored in auth.json under providers.{pandora_auth.PROVIDER}")
-    print("  Enable the toolset once: " + _TOOLS_ENABLE_HINT)
-    return 0
-
-
-def cmd_capture(args) -> int:
-    port = int(getattr(args, "port", CAPTURE_PORT) or CAPTURE_PORT)
-    wait_seconds = int(getattr(args, "wait", 600) or 600)
-
-    if not getattr(args, "no_browser", False):
-        _open_signin()
-
-    # Pre-bind check so a busy port fails fast instead of timing out later.
-    import socket
-    probe = socket.socket()
-    try:
-        probe.bind((CAPTURE_HOST, port))
-    except OSError as exc:
-        print(f"Port {port} on {CAPTURE_HOST} is already in use ({exc}).")
-        print("Close the stale process or use a different --port.")
-        return 1
-    finally:
-        probe.close()
-
-    inbox: "queue.Queue[dict[str, Any]]" = queue.Queue()
-    errors: "queue.Queue[str]" = queue.Queue()
-
-    def _start() -> None:
-        try:
-            _run_capture_listener(port, inbox)
-        except OSError as exc:
-            errors.put(str(exc))
-
-    thread = threading.Thread(target=_start, daemon=True)
-    thread.start()
-    try:
-        err = errors.get_nowait()
-        print(f"Could not bind the capture listener on {CAPTURE_HOST}:{port} ({err}).")
-        print("Close the stale process or use a different --port.")
-        return 1
-    except queue.Empty:
-        pass
-
-    print(f"Pandora session capture listening on http://{CAPTURE_HOST}:{port}{CAPTURE_PATH}")
-    print("\n1. In your signed-in pandora.com tab, open DevTools (F12) → Console.")
-    print("2. Paste the snippet below and press Enter.")
-    print("3. The session is sent to this terminal and stored automatically.")
-    print(f"\nWaiting up to {wait_seconds} s for the browser to send the session...\n")
-    print(capture_snippet(port))
-    print()
-
-    try:
-        payload = inbox.get(timeout=wait_seconds)
-    except queue.Empty:
-        print("\nTimed out — no session received. Re-run the snippet in the browser console,")
-        print("or copy the token manually and use `hermes pandora import-session`.")
-        return 1
-
-    token = str(payload.get("auth_token") or "").strip()
-    csrf = str(payload.get("csrf_token") or "").strip()
-    username = str(payload.get("username") or "").strip() or pandora_auth._secret("PANDORA_EMAIL")
-    cookies_raw = payload.get("cookies")
-    cookies = {str(k): str(v) for k, v in cookies_raw.items()
-               if isinstance(v, (str, int, float))} if isinstance(cookies_raw, dict) else {}
-    if not token:
-        print(f"Received a payload without an auth token: {payload!r}")
-        return 1
-
-    try:
-        pandora_auth.import_session(token, csrf, username, cookies=cookies)
-    except PandoraAuthError as exc:
-        print(f"Storing the session failed: {exc}")
-        return 1
-
-    print(f"\nSession received and stored (user: {username or 'unknown'}).")
-    _verify_session()
-    print("  Enable the toolset once: " + _TOOLS_ENABLE_HINT)
-    return 0
-
-
-def cmd_import_session(args) -> int:
-    token = (getattr(args, "token", "") or pandora_auth._secret("PANDORA_AUTH_TOKEN") or "").strip()
-    csrf = (getattr(args, "csrf", "") or pandora_auth._secret("PANDORA_CSRF_TOKEN") or "").strip()
-    username = (getattr(args, "username", "") or pandora_auth._secret("PANDORA_EMAIL") or "").strip()
-    cookies: dict[str, str] = {}
-    for item in getattr(args, "cookie", None) or []:
-        if "=" not in item:
-            print(f"Ignoring malformed --cookie (expected NAME=VALUE): {item}")
-            continue
-        name, value = item.split("=", 1)
-        if name.strip() and value.strip():
-            cookies[name.strip()] = value.strip()
-    if not token:
-        print("No session token provided.")
-        print("  Pass --token <loginAuthToken> (from devtools → Application → Local Storage),")
-        print("  or run `hermes pandora capture` and use the browser-console snippet.")
-        return 1
-    if not csrf:
-        print("  Note: no --csrf given; the csrftoken cookie will be re-derived on first use.")
-    try:
-        pandora_auth.import_session(token, csrf, username, cookies=cookies)
-    except PandoraAuthError as exc:
-        print(f"Import failed: {exc}")
-        return 1
-    print(f"Session imported (user: {username or 'unknown'}).")
-    _verify_session()
+    print("  Session stored in the plugin's data directory (session.json, mode 0600).")
     print("  Enable the toolset once: " + _TOOLS_ENABLE_HINT)
     return 0
 
@@ -411,12 +184,11 @@ def cmd_status(args) -> Optional[int]:
     if not status["logged_in"]:
         print("Pandora: not signed in.")
         print("  Run `hermes pandora login` (email + password — stored in the")
-        print("  OS keychain on Windows, or the profile .env when it is not)")
+        print("  OS keychain: Windows Credential Manager / macOS Keychain / Secret Service)")
         return 1
     print("Pandora: signed in")
     print(f"  Account:  {status['username']}")
-    auth_type = status.get("auth_type") or "unknown"
-    print(f"  Auth:     {auth_type}{' (browser fallback)' if auth_type == 'browser' else ''}")
+    print(f"  Auth:     {status.get('auth_type') or 'unknown'}")
     print("  Renew:    saved credentials (automatic re-login when the token lapses)")
     print(f"  Creds:    {pandora_auth.credential_source()}")
     print(f"  Device:   {status['device_uuid']}")
@@ -479,8 +251,6 @@ def cmd_setup(args) -> int:
 
 _COMMANDS = {
     "login": cmd_login,
-    "capture": cmd_capture,
-    "import-session": cmd_import_session,
     "status": cmd_status,
     "logout": cmd_logout,
     "setup": cmd_setup,
@@ -491,6 +261,6 @@ def handle(args) -> int:
     command = getattr(args, "pandora_command", None)
     func = _COMMANDS.get(command)
     if func is None:
-        print("Usage: hermes pandora {login|capture|import-session|status|logout|setup}")
+        print("Usage: hermes pandora {login|status|logout|setup}")
         return 1
     return func(args) or 0

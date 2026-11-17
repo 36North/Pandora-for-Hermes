@@ -203,7 +203,10 @@ class PandoraClient:
     # ── transport ──────────────────────────────────────────────────────────
 
     def _new_http_client(self, state: dict[str, Any]) -> httpx.Client:
-        client = httpx.Client(http2=False, timeout=DEFAULT_TIMEOUT, follow_redirects=True)
+        # follow_redirects=False: every request carries X-AuthToken/X-CsrfToken
+        # and the session cookies; httpx only strips Authorization (not these
+        # custom headers) on a cross-host redirect, so never follow one.
+        client = httpx.Client(http2=False, timeout=DEFAULT_TIMEOUT, follow_redirects=False)
         for name, value in (state.get("cookies") or {}).items():
             try:
                 client.cookies.set(name, value, domain=".pandora.com")
@@ -236,13 +239,15 @@ class PandoraClient:
         self._client = self._new_http_client(self._state)
 
     def _persist_cookies(self) -> None:
-        """Write rotated ``Set-Cookie`` values back to the auth state.
+        """Write rotated ``Set-Cookie`` values back to the session state.
 
-        PerimeterX (``_pxhd``) and the session cookies rotate mid-session. The
-        state on disk is only written at login, so a restart used to replay the
-        login-time values and look like a rollback. Compare the live jar first:
-        this runs after every request, and an auth.json write is only worth it
-        when something actually changed.
+        Pandora rotates its session cookies mid-session. The state on disk is
+        only written at login, so a restart used to replay the login-time
+        values and look like a rollback. Compare the live jar first: this runs
+        after every request, and a session.json write is only worth it when
+        something actually changed. These are cookies Pandora itself sets on
+        the plugin's own authenticated requests — ordinary cookie-jar
+        maintenance, not a copied browser session.
         """
         try:
             jar = {c.name: c.value for c in self._client.cookies.jar}

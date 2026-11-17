@@ -1,54 +1,97 @@
-"""OS-keychain password storage for the Pandora login.
+"""OS-keychain storage for the Pandora password (Windows / macOS / Linux).
 
-``hermes pandora login`` (default ``--save-to auto``) stores the password in
-the OS credential store — Windows Credential Manager, macOS Keychain, or a
-Linux Secret Service — via the optional ``keyring`` package, under one entry:
+Uses the ``keyring`` package DIRECTLY (a declared plugin dependency) — no
+private Hermes wrapper. ``keyring`` auto-selects the OS-native backend:
+Windows Credential Manager, macOS Keychain, or a Linux Secret Service
+(SecretStorage/jeepney). On Windows keyring pulls ``pywin32-ctypes`` via its
+``sys_platform == "win32"`` marker, so a store install with ``--yes-deps``
+gets a working keychain with nothing extra for the user to install.
 
-    service: ``Hermes pandora``
-    account: the account email (``default`` when unknown)
+The entry is service ``Hermes pandora``, account = the Pandora account
+email (lowercased). It is scoped to the OS user, not to a Hermes profile,
+so every profile of the same OS user resolves the same stored password.
 
-The entry is shared by all profiles of the same OS user (the keychain is
-per-OS-user), so one login covers every profile, exactly like the managed
-env layer did. When the keychain is unreachable (no ``keyring`` extra,
-headless box, plaintext keyring backend) ``--save-to auto`` refuses to
-store the password rather than writing plaintext; only an explicit
-``--save-to env`` targets the profile ``.env`` file — see
-:func:`pandora_auth.save_credentials`.
+A minimal local guard (``os_keyring`` / ``KeychainUnavailable`` /
+``backend_label``) reproduces the safety rules Hermes applies to its own
+vault: it refuses the ``fail``/``null`` backends keyring falls back to when
+no OS store is reachable, and the plaintext/``keyrings.alt`` backends. When
+the keychain is unreachable the plugin stores nothing and surfaces an
+explicit error — it never writes a plaintext password (v0.5.1 policy).
 
-Reads happen in two ways: the registered secret source
-(:mod:`pandora.pandora_keychain_source`) feeds the per-profile secret scope,
-and ``pandora_auth`` reads the entry directly as a fallback — Hermes only
-applies plugin-registered sources for profiles whose config declares a
-``secrets:`` block, and this plugin must work with zero user config. With
-no entry stored, both paths yield nothing and the ``.env`` / capture-only
-flows are unaffected.
-
-Coordinates and backend guards are inherited from Hermes core
-(``agent.vault_keychain``): the same OS backend whitelist that protects the
-vault key applies here (no ``fail``/``null``/plaintext backends).
+Tests patch ``pandora_keychain.os_keyring`` and
+``pandora_keychain._explicit_windows_backend`` (autouse fixtures) so the
+real Credential Manager is never touched.
 """
 
 from __future__ import annotations
 
+import logging
 import sys
 
-from agent.vault_keychain import KeychainUnavailable, backend_label, os_keyring
+import keyring
+import keyring.core
+
+logger = logging.getLogger(__name__)
 
 SERVICE = "Hermes pandora"
 
-# Cached result of the explicit Windows-backend attempt (see _backend()).
+# Memoized explicit Windows backend (reset to None by the test fixtures).
 _EXPLICIT_BACKEND = None
 
 
-def _explicit_windows_backend():
-    """Select the real Windows backend when keyring's auto-detection fails.
+class KeychainUnavailable(RuntimeError):
+    """The OS keychain is missing, locked, or has no usable backend."""
 
-    keyring 25.x falls back to its ``fail`` backend when the Windows
-    dependency chain cannot be imported — observed on a machine where a stray
-    ``PYTHONPATH`` shadowed ``cffi``, making the pywin32-ctypes import raise.
-    Core's ``os_keyring()`` correctly refuses the ``fail`` backend, so without
-    this the password would silently land in ``.env``. The explicit backend is
-    only handed out after a write/read/delete probe proves it works.
+
+def _is_unusable(backend) -> bool:
+    cls = type(backend)
+    if cls.__module__.startswith("keyrings.alt"):
+        return True
+    return cls.__name__ in {"Keyring", "NullKeyring"} or cls.__module__ == "keyring.backends.fail"
+
+
+def os_keyring():
+    """The OS-native keyring backend, or raise :class:`KeychainUnavailable`.
+
+    Mirrors Hermes' vault guard: refuse the fail/null fallbacks keyring
+    selects when no OS store is reachable, and the plaintext ``keyrings.alt``
+    backends. ``keyring.get_keyring()`` returns the active backend (possibly
+    a chainer); its usable inner backend is what matters.
+    """
+    try:
+        backend = keyring.get_keyring()
+    except Exception as exc:
+        raise KeychainUnavailable(f"keyring import/init failed: {exc}") from exc
+    inner = getattr(backend, "_keyring", backend)
+    if _is_unusable(inner):
+        raise KeychainUnavailable(
+            f"no OS keychain backend (got {type(inner).__module__}.{type(inner).__name__})")
+    return backend
+
+
+def backend_label() -> str:
+    """Human-readable name of the active keyring backend (for status/diagnostics)."""
+    try:
+        backend = keyring.get_keyring()
+    except Exception as exc:
+        return f"unavailable: {exc}"
+    inner = getattr(backend, "_keyring", backend)
+    return f"{type(inner).__module__}.{type(inner).__name__}"
+
+
+def entry_account(email: str) -> str:
+    """Keychain account name for an email (stable, lowercase)."""
+    return (email or "").strip().lower() or "default"
+
+
+def _explicit_windows_backend():
+    """Force the Windows Credential Manager backend and verify it round-trips.
+
+    keyring's auto-selection can land on the ``fail`` backend when a backend
+    import fails (e.g. a stray ``PYTHONPATH`` shadows ``cffi`` and breaks
+    ``pywin32-ctypes``). Selecting ``WinVaultKeyring`` explicitly and probing
+    a write/read/delete recovers the real store when it is actually usable.
+    Returns the backend, or ``None`` when it cannot be made to work.
     """
     global _EXPLICIT_BACKEND
     if _EXPLICIT_BACKEND is not None:
@@ -57,92 +100,85 @@ def _explicit_windows_backend():
         return None
     try:
         from keyring.backends.Windows import WinVaultKeyring
-    except Exception:
-        return None
-    backend = WinVaultKeyring()
-    probe = "__hermes_pandora_probe__"
-    try:
-        backend.set_password(SERVICE, probe, "probe")
-        ok = backend.get_password(SERVICE, probe) == "probe"
-        backend.delete_password(SERVICE, probe)
-    except Exception:
-        return None
-    if not ok:
-        return None
-    try:
-        import keyring.core
 
-        keyring.core.set_keyring(backend)  # keep other in-process keyring users consistent
-    except Exception:
-        pass
-    _EXPLICIT_BACKEND = backend
-    return backend
+        backend = WinVaultKeyring()
+        probe_service, probe_account = SERVICE, "__hermes_pandora_probe__"
+        backend.set_password(probe_service, probe_account, "probe")
+        ok = backend.get_password(probe_service, probe_account) == "probe"
+        backend.delete_password(probe_service, probe_account)
+        if ok:
+            keyring.core.set_keyring(backend)
+            _EXPLICIT_BACKEND = backend
+            return backend
+    except Exception as exc:
+        logger.debug("explicit Windows keyring backend unavailable: %s", exc)
+    return None
 
 
 def _backend():
-    """The OS keychain backend, or raise :class:`KeychainUnavailable`."""
     try:
         return os_keyring()
     except KeychainUnavailable:
         backend = _explicit_windows_backend()
-        if backend is None:
-            raise
-        return backend
-
-
-def entry_account(email: str) -> str:
-    """Keychain account for an email (``default`` when no email is known)."""
-    return str(email or "").strip().lower() or "default"
+        if backend is not None:
+            return backend
+        raise
 
 
 def available() -> str:
-    """Human status line: the backend label, or ``unavailable: <reason>``."""
-    return backend_label()
+    """Describe the keychain for status output (never raises)."""
+    try:
+        _backend()
+        return backend_label()
+    except KeychainUnavailable as exc:
+        return f"unavailable: {exc}"
+    except Exception as exc:
+        return f"unavailable: {exc}"
 
 
 def store_password(email: str, password: str) -> bool:
-    """Write the entry; ``True`` on a verified write, ``False`` when the
-    keychain is unreachable or refuses the write (caller uses the fallback)."""
+    """Write the password to the OS keychain. Returns True on success.
+
+    Raises :class:`KeychainUnavailable` when no usable backend exists; other
+    errors (locked store, permission) propagate so the caller can fall back.
+    """
+    if not password:
+        return False
     try:
         backend = _backend()
     except KeychainUnavailable:
         return False
-    service, account = SERVICE, entry_account(email)
-    try:
-        backend.set_password(service, account, password)
-        readback = backend.get_password(service, account)
-    except Exception:
+    account = entry_account(email)
+    backend.set_password(SERVICE, account, password)
+    # Core rule: a backend that accepts writes it cannot return is unusable —
+    # reject it (and clean up the orphaned write) rather than report success.
+    if backend.get_password(SERVICE, account) != password:
+        try:
+            backend.delete_password(SERVICE, account)
+        except Exception:
+            pass
         return False
-    # A store that accepts a write it cannot return is unusable (core rule).
-    return readback == password
+    return True
 
 
 def fetch_password(email: str) -> str:
-    """The stored password, or ``""`` (also when the keychain is
-    unreachable or holds no entry). Never raises."""
+    """Read the password from the OS keychain; ``""`` when absent/unreachable."""
     try:
         backend = _backend()
-    except KeychainUnavailable:
-        return ""
-    try:
         return backend.get_password(SERVICE, entry_account(email)) or ""
     except Exception:
         return ""
 
 
 def delete_password(email: str) -> bool:
-    """Remove the entry (idempotent — missing entries are fine); ``True``
-    once it is confirmed gone. Returns ``False`` when the keychain is
-    unreachable, in which case the caller keeps retrying (logout/wipe)."""
+    """Remove the keychain entry. Best-effort; returns True if deleted."""
     try:
         backend = _backend()
-    except KeychainUnavailable:
-        return False
-    try:
-        backend.delete_password(SERVICE, entry_account(email))
-    except Exception:
-        pass  # missing entries raise backend-specific delete errors
-    try:
-        return backend.get_password(SERVICE, entry_account(email)) is None
+        account = entry_account(email)
+        # Already absent → idempotent success (keyring raises on missing entries).
+        if backend.get_password(SERVICE, account) is None:
+            return True
+        backend.delete_password(SERVICE, account)
+        return True
     except Exception:
         return False

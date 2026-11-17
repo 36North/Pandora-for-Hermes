@@ -1,4 +1,4 @@
-"""Tests for credential persistence: only Hermes's profile secret scope is used."""
+"""Credential persistence: the OS keychain is the only store; .env is never written."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from pandora import pandora_auth
 
 
 class _Writer:
-    """Stand-in for hermes_cli.config's .env writers."""
+    """Stand-in for hermes_cli.config's .env writers (must never be called)."""
 
     def __init__(self):
         self.saved: dict[str, str] = {}
@@ -23,16 +23,21 @@ class _Writer:
 
 @pytest.fixture
 def env_writer(monkeypatch):
+    """Spy on the .env writers AND force the keychain path.
+
+    On a dev machine with `keyring` installed the real OS backend is
+    reachable, and a test must never write to it — so the OS backend is
+    replaced with one that raises, exercising the keychain-only default.
+    """
     import hermes_cli.config as config
-    from agent.vault_keychain import KeychainUnavailable
 
     from pandora import pandora_keychain
+    from pandora.pandora_keychain import KeychainUnavailable
 
     writer = _Writer()
     monkeypatch.setattr(config, "save_env_value", writer.save)
     monkeypatch.setattr(config, "remove_env_value", writer.remove)
-    # Force the .env path: on a dev machine with `keyring` installed the real
-    # OS backend is reachable and a test must never write to it.
+
     def _no_keychain():
         raise KeychainUnavailable("test: keyring not installed")
 
@@ -44,32 +49,18 @@ def env_writer(monkeypatch):
     return writer
 
 
-def test_save_credentials_env_mode_writes_the_declared_names(env_writer):
-    pandora_auth.save_credentials("me@example.com", "pw", save_to="env")
-    assert env_writer.saved == {"PANDORA_EMAIL": "me@example.com", "PANDORA_PASSWORD": "pw"}
-
-
-def test_save_credentials_skips_empty_values(env_writer):
-    pandora_auth.save_credentials("", "", save_to="env")
+def test_save_credentials_never_writes_the_env(env_writer):
+    """The plugin must not write (or scrub) .env — plaintext is the user's job."""
+    with pytest.raises(pandora_auth.PandoraAuthError):
+        pandora_auth.save_credentials("me@example.com", "pw")
     assert env_writer.saved == {}
-    pandora_auth.save_credentials("me@example.com", "", save_to="env")
-    assert env_writer.saved == {"PANDORA_EMAIL": "me@example.com"}
+    assert env_writer.removed == []
 
 
-def test_save_credentials_auto_stores_nothing_without_a_password(env_writer):
-    # No keychain write is attempted and no plaintext .env lines appear.
+def test_save_credentials_stores_nothing_without_a_password(env_writer):
     assert pandora_auth.save_credentials("me@example.com", "") == "keychain"
     assert env_writer.saved == {}
-
-
-def test_forget_credentials_removes_password_only_by_default(env_writer):
-    pandora_auth.forget_credentials()
-    assert env_writer.removed == ["PANDORA_PASSWORD"]
-
-
-def test_forget_credentials_removes_both_when_asked(env_writer):
-    pandora_auth.forget_credentials(keep_email=False)
-    assert env_writer.removed == ["PANDORA_EMAIL", "PANDORA_PASSWORD"]
+    assert env_writer.removed == []
 
 
 def test_secret_resolves_from_the_process_env(monkeypatch):
@@ -79,7 +70,7 @@ def test_secret_resolves_from_the_process_env(monkeypatch):
     monkeypatch.delenv("PANDORA_PASSWORD", raising=False)
 
 
-def test_secret_email_falls_back_to_provider_state(monkeypatch):
+def test_secret_email_falls_back_to_the_session(monkeypatch):
     monkeypatch.delenv("PANDORA_EMAIL", raising=False)
     monkeypatch.setattr(pandora_auth, "load_state", lambda: {"username": "state@example.com"})
     assert pandora_auth._secret("PANDORA_EMAIL") == "state@example.com"

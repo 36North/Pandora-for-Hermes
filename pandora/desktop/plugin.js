@@ -59,26 +59,13 @@ const CSS = `
 .pandora-item-sub { font-size: 0.625rem; color: var(--ui-text-quaternary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 `
 
-// Hermes serves a user plugin's dashboard API only from the gateway's launch
-// profile; a request scoped to a secondary profile (the app's active profile)
-// is refused before it reaches the plugin. The plugin itself — and its player
-// — live in the launch profile, so retry on the primary connection: the same
-// bridge call ctx.rest makes, minus the profile tag.
+// All dashboard traffic goes through the plugin's ctx.rest. If that 404s on a
+// secondary profile, the backend genuinely is not reachable there — surface
+// it (the not-installed banner names the profile) instead of routing around
+// the plugin API. A secondary-profile 404 is a Hermes issue to file, not a
+// reason to reach for a private bridge.
 async function rest(ctx, path, opts = {}) {
-  try {
-    return await ctx.rest(path, opts)
-  } catch (err) {
-    const message = String(err && err.message ? err.message : err)
-    const bridge = typeof window !== 'undefined' && window.hermesDesktop && window.hermesDesktop.api
-    if (!bridge || !/404|not found/i.test(message)) throw err
-    console.warn('[pandora] ctx.rest failed; retrying on the primary connection:', message)
-    return bridge({
-      path: `/api/plugins/${ID}${path}`,
-      method: opts.method,
-      body: opts.body,
-      timeoutMs: opts.timeoutMs
-    })
-  }
+  return await ctx.rest(path, opts)
 }
 
 // Pure on purpose (no SDK, no React) so it can be exercised without the app:

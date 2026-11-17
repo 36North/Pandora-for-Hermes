@@ -9,7 +9,7 @@ keyring reads sprinkled through the plugin.
 Zero user configuration by design: the source reports itself always enabled
 and yields nothing until a login has written an entry for this profile's
 PANDORA_EMAIL (or the stored session's username). With no entry, the scope
-stays exactly as before — ``.env`` values and the capture-only flow are
+stays exactly as before — ``.env`` values and externally managed secrets are
 unaffected.
 """
 
@@ -46,9 +46,9 @@ class PandoraKeychainSource(SecretSource):
 
             email = (os.environ.get("PANDORA_EMAIL") or "").strip()
             if not email:
-                # Capture-only installs keep the account name in the provider
-                # state rather than in .env; the keychain account is the email,
-                # so resolve it the same way the rest of the plugin does.
+                # Installs that never wrote PANDORA_EMAIL keep the account name
+                # in the session state; the keychain account is the email, so
+                # resolve it the same way the rest of the plugin does.
                 from .pandora_auth import load_state
 
                 email = str((load_state() or {}).get("username") or "").strip()

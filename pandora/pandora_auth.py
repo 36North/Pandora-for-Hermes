@@ -15,61 +15,56 @@ DEAD (always returns ``200 {}`` with no session) — do not use it.
 The API token is short-lived (Pandora's ``inactivityTimeout`` is 14400 s =
 4 h of idle), so the plugin keeps the account's email/password and re-logs
 in transparently whenever a 401 hits: ``relogin()`` resolves the password
-from the OS keychain entry (or, for an explicit ``--save-to env`` install,
-through Hermes's secret scope). ``hermes pandora login`` stores the
-password in the **OS keychain** — Windows Credential Manager, macOS
+from the OS keychain entry (or from a ``PANDORA_PASSWORD`` the user set
+themselves, through Hermes's secret scope). ``hermes pandora login`` stores
+the password in the **OS keychain** — Windows Credential Manager, macOS
 Keychain, or a Linux Secret Service (entry ``Hermes pandora`` / account
 email, shared by every profile of the OS user) — via the ``keyring``
-package that ships with the plugin. There is **no silent plaintext
-fallback**: when the keychain is unreachable, ``--save-to auto`` refuses to
-store the password at all (the session still works until the token lapses).
-``--save-to`` picks the target: ``auto`` (default: keychain, else refuse),
-``keychain`` or ``env`` (explicit plaintext opt-in). The password lives in
-exactly one place: a successful keychain write removes the ``.env`` lines.
+package that ships with the plugin. There is **no plaintext fallback**: the
+plugin never writes ``.env``. When the keychain is unreachable the password
+is NOT stored at all (the session still works until the token lapses); a
+user who wants a plaintext copy sets ``PANDORA_PASSWORD`` themselves.
 
 PerimeterX: Pandora fronts ``/api/v1/auth/login`` with PerimeterX bot
 detection. Scripted attempts usually get through, but when they do not the
-API answers 403 (``errorCode 1215 s2s_high_score``) — for both password
-logins and renewals. The fallback is a one-time sign-in in the user's real
-browser:
-
-- ``hermes pandora capture`` starts a loopback listener (127.0.0.1:18642) and
-  prints a browser-console snippet; the signed-in browser POSTs the token +
-  csrftoken + cookies, and the plugin stores them; or
-- ``hermes pandora import-session --token ... --csrf ...``
-  stores values copied from devtools (Application → Local Storage, the
-  ``loginAuthToken`` state key; Application → Network → Cookies).
-
-A captured/imported session works until the token lapses; renewal then goes
-through the stored password as above, so a profile that imported a session
-without ever storing a password needs one ``hermes pandora login`` before
-its first 401.
+API answers 403 (``errorCode 1215 s2s_high_score``). The plugin signs in
+only with the user's own credentials and does NOT bypass bot protection —
+it does not copy or replay a browser's PerimeterX cookies. On a 403 the
+error tells the user to wait and retry ``hermes pandora login``, or use the
+official Pandora app.
 
 Credentials flow through Hermes's secret scope
 (``agent.secret_scope.get_secret``): the keychain secret source registered
-by the plugin, the active profile's ``.env``, any external secret source
-the user has configured, or the managed env layer
-(``$HERMES_MANAGED_DIR/.env``, ``/etc/hermes``) for all-profiles use — with
-a direct OS-keychain read as the password's fallback when the scope has
-nothing (Hermes only APPLIES plugin-registered sources for profiles that
-declare a ``secrets:`` block; the plugin must work with zero config). The
-plugin never reads another profile's files.
+by the plugin, a ``PANDORA_PASSWORD`` the user set in the active profile's
+``.env`` / managed env layer / external secret source — with a direct
+OS-keychain read as the password's fallback when the scope has nothing
+(Hermes only APPLIES plugin-registered sources for profiles that declare a
+``secrets:`` block; the plugin must work with zero config). The plugin only
+READS these values; it never writes them and never reads another profile's
+files.
 
-Session state (token, cookie jar, device id) lives in the ACTIVE profile's
-``auth.json`` under ``providers.pandora`` (same convention as the official
-Spotify plugin). Because credentials resolve from the profile's scope, a
-profile with no saved session self-heals on first use: the next call
-re-auths automatically from the stored password.
+Session state (token, cookie jar, device id) lives in the plugin's OWN data
+directory — ``plugins.plugin_storage.plugin_data_dir("pandora") /
+session.json`` (mode 0600) — never in Hermes' ``auth.json`` and never through
+a private Hermes auth API. Because credentials resolve from the profile's
+scope, a profile with no saved session self-heals on first use: the next
+call re-auths automatically from the stored password.
 """
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import httpx
+
+from hermes_constants import get_hermes_home
+from plugins.plugin_storage import plugin_data_dir
 
 logger = logging.getLogger(__name__)
 
@@ -84,95 +79,6 @@ USER_AGENT = (
     "(KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
 )
 
-# Loopback capture listener used by the browser-console fallback.
-CAPTURE_HOST = "127.0.0.1"
-CAPTURE_PORT = 18642
-CAPTURE_PATH = "/capture"
-CAPTURE_CONSOLE_SNIPPET = """\
-(async () => {
-  // Hermes Pandora plugin: send your Pandora session to the local capture
-  // listener. Run in the browser console on a SIGNED-IN pandora.com tab.
-  let token = "", username = "", fromStore = false;
-  // Fast path: the SPA's own cached token, if it happens to be there.
-  for (let i = 0; i < localStorage.length; i++) {
-    const key = localStorage.key(i);
-    try {
-      const value = JSON.parse(localStorage.getItem(key) || "null");
-      const state = value && typeof value === "object" ? (value.state || value) : null;
-      if (state && typeof state.loginAuthToken === "string" && state.loginAuthToken) {
-        token = state.loginAuthToken;
-        username = state.username || "";
-        fromStore = true;
-        break;
-      }
-    } catch (e) { /* keep scanning */ }
-  }
-  // Fallback: ask the server directly, same-origin, exactly like the web
-  // app's own bootstrap. The SPA's localStorage token is short-lived and can
-  // be absent even while the browser is still signed in — this call asks the
-  // server for the account token straight away (your cookies are sent along).
-  if (!token) {
-    try {
-      const res = await fetch("/api/v1/auth/anonymousLogin", {
-        method: "POST", credentials: "include",
-        headers: { "Content-Type": "application/json" }, body: "{}"
-      });
-      if (res.status === 200) {
-        const j = await res.json().catch(() => null);
-        if (j && typeof j.authToken === "string" && j.authToken) token = j.authToken;
-      }
-    } catch (e) { /* no token — reported below */ }
-  }
-  if (!token) {
-    alert("No Pandora session token found. Make sure pandora.com is showing signed-in in THIS browser (reload once, wait a few seconds, re-run). If you are signed in a different browser, run this snippet there instead.");
-    return;
-  }
-  const csrf = ((document.cookie.match(/csrftoken=([^;]+)/) || [])[1]) || "";
-  // Every JS-readable cookie the server may check on later calls — the
-  // PerimeterX/anti-bot ones in particular.
-  const cookies = {};
-  for (const part of document.cookie.split(";")) {
-    const p = part.trim();
-    const i = p.indexOf("=");
-    if (i > 0) {
-      try { cookies[decodeURIComponent(p.slice(0, i))] = decodeURIComponent(p.slice(i + 1)); } catch (e) { }
-    }
-  }
-  // A token minted here must be PROVEN to be the account: Pandora hands
-  // anonymous visitors a fully working guest listener, so a zero-station
-  // result means this browser is not signed in.
-  if (!fromStore) {
-    let stations = -1;
-    try {
-      const st = await fetch("/api/v1/station/getStations", {
-        method: "POST", credentials: "include",
-        headers: { "Content-Type": "application/json",
-                   "X-AuthToken": token,
-                   "X-CsrfToken": decodeURIComponent(csrf) },
-        body: "{}"
-      });
-      if (st.status === 200) {
-        const sj = await st.json().catch(() => null);
-        if (sj) stations = (typeof sj.totalStations === "number") ? sj.totalStations
-                         : (Array.isArray(sj.stations) ? sj.stations.length : -1);
-      }
-    } catch (e) { }
-    if (stations === 0) {
-      alert("This browser is NOT signed in to pandora.com (the server answered with a guest session: zero stations). Run this snippet in the browser where pandora.com shows your account.");
-      return;
-    }
-  }
-  fetch("http://127.0.0.1:__PORT__/capture", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ auth_token: token, csrf_token: decodeURIComponent(csrf), username: username, cookies: cookies }),
-  })
-    .then((r) => r.text())
-    .then((t) => alert("Session sent to Hermes: " + t))
-    .catch((e) => alert("Could not reach the Hermes capture listener (is `hermes pandora capture` running?): " + e));
-})();
-"""
-
 
 class PandoraAuthError(RuntimeError):
     """Authentication failed in a way the caller should surface."""
@@ -186,11 +92,6 @@ class PandoraAuthError(RuntimeError):
 
 class PandoraAuthRequiredError(PandoraAuthError):
     """No usable session — the user must run ``hermes pandora login``."""
-
-
-def capture_snippet(port: int = CAPTURE_PORT) -> str:
-    """Browser-console snippet wired to the given capture listener port."""
-    return CAPTURE_CONSOLE_SNIPPET.replace("__PORT__", str(port))
 
 
 # ── settings ────────────────────────────────────────────────────────────────
@@ -208,10 +109,11 @@ def _keychain_password(email: str) -> str:
 def _secret(name: str, default: str = "") -> str:
     """Resolve a credential through Hermes's profile secret scope, then the OS keychain.
 
-    ``get_secret`` reads the ACTIVE profile's scope only (its ``.env``, any
-    external secret source, and the managed env layer) and never another
-    profile's values. The email additionally falls back to the provider
-    state's ``username`` (non-secret metadata).
+    ``get_secret`` reads the ACTIVE profile's scope only (a ``PANDORA_*``
+    value the user set in its ``.env``, any external secret source, and the
+    managed env layer) and never another profile's values. The email
+    additionally falls back to the session's ``username`` (non-secret
+    metadata). The plugin only READS these values — it never writes them.
 
     The password additionally falls back to a direct OS-keychain read:
     Hermes only *applies* plugin-registered secret sources for a profile
@@ -219,7 +121,8 @@ def _secret(name: str, default: str = "") -> str:
     (``env_loader._apply_external_secret_sources`` / the routed hydrate path
     both return early on an empty block), and a store plugin must not
     require users to edit config. The scope still wins whenever it supplies
-    a value, so ``.env`` and external sources behave exactly as before.
+    a value, so a user-set ``.env`` / external source behaves exactly as
+    before.
     """
     try:
         from agent.secret_scope import get_secret
@@ -244,9 +147,9 @@ def credential_source() -> str:
     """Where the saved password resolves from — never the value itself.
 
     ``keychain`` = the OS keychain entry written by ``pandora login``;
-    ``env`` = the profile's ``.env`` / process environment, a
-    ``(from <source>)`` suffix names an external secret source; ``none`` =
-    nothing resolvable.
+    ``env`` = a ``PANDORA_PASSWORD`` the user set in the profile's ``.env`` /
+    process environment, a ``(from <source>)`` suffix names an external
+    secret source; ``none`` = nothing resolvable.
     """
     try:
         from agent.secret_scope import get_secret, secret_source_label
@@ -269,59 +172,32 @@ def base_url() -> str:
     return (_secret("PANDORA_API_BASE_URL", DEFAULT_BASE_URL) or DEFAULT_BASE_URL).rstrip("/")
 
 
-def save_credentials(email: str, password: str, *, save_to: str = "auto") -> str:
-    """Persist credentials: the OS keychain by default — never plaintext without consent.
+def save_credentials(email: str, password: str) -> str:
+    """Persist the password in the OS keychain ONLY — never write ``.env``.
 
-    ``save_to`` decides where:
-
-    * ``auto`` (default) — the OS keychain (Windows Credential Manager /
-      macOS Keychain / Secret Service) via the plugin's ``keyring``
-      dependency. When the keychain is unreachable the password is NOT
-      stored anywhere and :class:`PandoraAuthError` says so — failing the
-      default is preferred over silently writing a plaintext password.
-    * ``keychain`` — same as ``auto`` (kept for explicitness/compatibility).
-    * ``env`` — explicit opt-in only: write ``PANDORA_EMAIL`` /
-      ``PANDORA_PASSWORD`` to the ACTIVE profile's ``.env`` (plaintext on
-      disk; the user must have asked for it).
-
-    A successful keychain write removes any plaintext ``.env`` lines, so the
-    password lives in exactly one place. Returns ``"keychain"`` or
-    ``"env"``. ``hermes_cli.config.save_env_value`` is Hermes's own
-    ``.env`` writer (it refreshes the secret-scope cache), so ``.env`` values
-    land exactly where ``get_secret`` reads them; this function never touches
-    another profile.
+    The OS keychain (Windows Credential Manager / macOS Keychain / Secret
+    Service) via the plugin's ``keyring`` dependency. When the keychain is
+    unreachable the password is NOT stored anywhere and
+    :class:`PandoraAuthError` says so — failing the default is preferred over
+    silently writing a plaintext password. A user who wants a plaintext copy
+    sets ``PANDORA_PASSWORD`` themselves (Hermes reads it through its secret
+    scope); the plugin never writes it. Returns ``"keychain"``.
     """
-    mode = (save_to or "auto").strip().lower()
-    if mode not in {"auto", "keychain", "env"}:
-        raise PandoraAuthError(
-            f"Unknown save target {save_to!r}; use auto, keychain or env.",
-            code="pandora_bad_save_target")
-    if mode in {"auto", "keychain"}:
-        if not (email and password):
-            return "keychain"  # nothing to store
-        from . import pandora_keychain
+    if not (email and password):
+        return "keychain"  # nothing to store
+    from . import pandora_keychain
 
-        if pandora_keychain.store_password(email, password):
-            from hermes_cli.config import remove_env_value
-
-            remove_env_value("PANDORA_PASSWORD")
-            remove_env_value("PANDORA_EMAIL")
-            return "keychain"
-        raise PandoraAuthError(
-            "The OS keychain is unreachable ("
-            + pandora_keychain.available()
-            + "), so the password was NOT stored. The sign-in above still "
-            "works until the token expires. If you accept a plaintext copy, "
-            "re-run with `--save-to env`; the plugin never writes plaintext "
-            "passwords by default.",
-            code="pandora_keychain_unavailable")
-    from hermes_cli.config import save_env_value
-
-    if email:
-        save_env_value("PANDORA_EMAIL", email)
-    if password:
-        save_env_value("PANDORA_PASSWORD", password)
-    return "env"
+    if pandora_keychain.store_password(email, password):
+        return "keychain"
+    raise PandoraAuthError(
+        "The OS keychain is unreachable ("
+        + pandora_keychain.available()
+        + "), so the password was NOT stored. The sign-in above still "
+        "works until the token expires. To keep a plaintext copy yourself, "
+        "set PANDORA_PASSWORD in your environment or profile .env (Hermes "
+        "reads it through its secret scope); the plugin never writes "
+        "plaintext passwords.",
+        code="pandora_keychain_unavailable")
 
 
 def keychain_entry(email: str) -> str:
@@ -331,35 +207,49 @@ def keychain_entry(email: str) -> str:
     return f"{pandora_keychain.SERVICE} / {pandora_keychain.entry_account(email)}"
 
 
-def forget_credentials(*, keep_email: bool = True) -> None:
-    from hermes_cli.config import remove_env_value
+# ── state (the plugin's own data dir: session.json, never Hermes' auth.json) ─
 
-    if not keep_email:
-        remove_env_value("PANDORA_EMAIL")
-    remove_env_value("PANDORA_PASSWORD")
+def _session_path() -> Path:
+    """``<HERMES_HOME>/plugin-data/pandora/session.json`` — plugin-owned."""
+    return plugin_data_dir("pandora") / "session.json"
 
-
-# ── state (auth.json: providers.pandora) ────────────────────────────────────
 
 def load_state() -> dict[str, Any]:
-    from hermes_cli.auth import get_provider_auth_state
-    return dict(get_provider_auth_state(PROVIDER) or {})
+    try:
+        data = json.loads(_session_path().read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def save_state(state: dict[str, Any]) -> None:
-    # No public provider-state writer exists; this is the same seam the official
-    # Spotify plugin uses. The transaction yields the store the state was read
-    # from (profile, or the global-root fallback) and the write keeps
-    # active_provider untouched.
-    from hermes_cli.auth import _provider_state_transaction, _save_provider_state_to_source
+    """Atomically write the session as a 0600 file in the plugin's data dir.
 
-    with _provider_state_transaction(PROVIDER) as (auth_store, _current, source_path):
-        _save_provider_state_to_source(auth_store, PROVIDER, state, source_path)
+    A temp file + ``os.replace`` keeps concurrent readers (the dashboard polls
+    while a tool writes) from ever seeing a half-written file. No private
+    Hermes auth API is involved.
+    """
+    path = _session_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(state, indent=2).encode("utf-8")
+    tmp = path.with_name(f".session.{os.getpid()}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, payload)
+    finally:
+        os.close(fd)
+    try:
+        os.chmod(str(tmp), 0o600)
+    except OSError:
+        pass
+    os.replace(str(tmp), str(path))
 
 
 def clear_state() -> None:
-    from hermes_cli.auth import clear_provider_auth
-    clear_provider_auth(PROVIDER)
+    try:
+        _session_path().unlink()
+    except FileNotFoundError:
+        pass
 
 
 def device_uuid() -> str:
@@ -372,8 +262,6 @@ def device_uuid() -> str:
 
 
 def _install_id() -> str:
-    from hermes_constants import get_hermes_home
-
     path = get_hermes_home() / "install_id"
     try:
         value = path.read_text(encoding="utf-8").strip()
@@ -460,15 +348,12 @@ def _error_message(response: httpx.Response) -> str:
     return (response.text or "").strip()[:300]
 
 
-def _perimeterx_fallback() -> str:
+def _bot_protection_message() -> str:
     return (
         "Pandora's bot protection (PerimeterX) blocked this login attempt (HTTP 403). "
-        f"Sign in once in your real browser at {SIGNIN_URL}, then either: "
-        "(1) run `hermes pandora capture` and execute the browser-console snippet it "
-        "prints (F12 → Console on the signed-in pandora.com tab), or "
-        "(2) copy the session token from devtools (Application → Local Storage → the "
-        "`loginAuthToken` state key) and run `hermes pandora import-session "
-        "--token <token> --csrf <csrftoken cookie>`."
+        "The plugin signs in only with your own credentials and does not bypass bot "
+        "protection. Wait a few minutes and run `hermes pandora login` again, or sign "
+        f"in with the official Pandora app ({SIGNIN_URL})."
     )
 
 
@@ -490,7 +375,11 @@ def login(username: str, password: str, *, timeout: float = 30.0) -> dict[str, A
         "Referer": f"{base_url()}/account/sign-in",
     }
     try:
-        with httpx.Client(follow_redirects=True, timeout=timeout, headers=headers) as client:
+        # follow_redirects=False: these requests carry the password and the
+        # CSRF token, and httpx only strips Authorization (not custom headers
+        # such as X-CsrfToken) on a cross-host redirect — never let them leave
+        # Pandora's host.
+        with httpx.Client(follow_redirects=False, timeout=timeout, headers=headers) as client:
             # Page load first: the csrftoken cookie is set on it.
             try:
                 client.get(base_url() + "/", headers={"Accept": "text/html"})
@@ -516,7 +405,7 @@ def login(username: str, password: str, *, timeout: float = 30.0) -> dict[str, A
         ) from exc
 
     if status_code == 403:
-        raise PandoraAuthError(_perimeterx_fallback(), code="pandora_login_http_403",
+        raise PandoraAuthError(_bot_protection_message(), code="pandora_login_http_403",
                                relogin_required=True)
     if status_code in (400, 401):
         detail = _error_message(body)
@@ -543,7 +432,7 @@ def login(username: str, password: str, *, timeout: float = 30.0) -> dict[str, A
         detail = _error_message(body) or "no auth token in the response"
         raise PandoraAuthError(
             f"Pandora login did not return a session token ({detail}). "
-            f"The sign-in may need a browser instead — see {SIGNIN_URL}",
+            f"Wait a minute and retry `hermes pandora login` — see {SIGNIN_URL}",
             code="pandora_login_no_token", relogin_required=True)
 
     now = datetime.now(timezone.utc).isoformat()
@@ -570,22 +459,22 @@ def relogin(*, timeout: float = 30.0) -> dict[str, Any]:
     Tries the stored email/password: by default the OS keychain entry
     written by ``hermes pandora login`` (Windows Credential Manager / macOS
     Keychain / Linux Secret Service, entry ``Hermes pandora`` / account
-    email), or — when the keychain is unreachable — the profile ``.env`` /
-    managed env layer. Sessions expire after Pandora's inactivityTimeout
-    (~4 h of idle), so this runs whenever a 401 hits. A masked/placeholder
-    password (e.g. ``***``) is detected up front: re-logging in with it
-    would just fail with a confusing "invalid password" error.
+    email), or a ``PANDORA_PASSWORD`` the user set themselves in the profile
+    ``.env`` / managed env layer. Sessions expire after Pandora's
+    inactivityTimeout (~4 h of idle), so this runs whenever a 401 hits. A
+    masked/placeholder password (e.g. ``***``) is detected up front:
+    re-logging in with it would just fail with a confusing "invalid password"
+    error.
     """
     email = _secret("PANDORA_EMAIL")
     password = _secret("PANDORA_PASSWORD")
     if not email or not password:
         raise PandoraAuthRequiredError(
             "Pandora session expired and no saved credentials were found in this "
-            "profile's secret scope (OS keychain, .env or managed env layer). "
+            "profile's secret scope (OS keychain or a PANDORA_PASSWORD you set). "
             "Run `hermes pandora login` here — it signs in and stores the "
             "password in the OS keychain (Windows Credential Manager on "
-            "Windows), falling back to this profile's .env when the keychain "
-            "is unreachable — or put PANDORA_EMAIL/PANDORA_PASSWORD in the "
+            "Windows) — or set PANDORA_EMAIL/PANDORA_PASSWORD yourself in the "
             "managed env layer to cover all profiles.",
             code="pandora_relogin_credentials_missing", relogin_required=True)
     if password.strip() in {"***", "REDACTED"}:
@@ -608,55 +497,15 @@ def resolve_credentials(*, force_relogin: bool = False) -> dict[str, Any]:
     return relogin()
 
 
-def import_session(token: str, csrf_token: str = "", username: str = "",
-                   cookies: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Store a session obtained outside the headless flow (browser fallback).
-
-    Used by ``hermes pandora import-session`` and by the loopback capture
-    listener started by ``hermes pandora capture``. ``cookies`` carries the
-    extra cookies the browser sent (the PerimeterX/anti-bot jar in
-    particular); ``csrf_token`` is folded into that jar as ``csrftoken``.
-    """
-    token = (token or "").strip()
-    if not token:
-        raise PandoraAuthError(
-            "A Pandora session token is required (auth_token).",
-            code="pandora_import_no_token", relogin_required=True)
-    cookie_map: dict[str, str] = {}
-    for name, value in (cookies or {}).items():
-        name = str(name).strip()
-        value = str(value).strip()
-        if name and value:
-            cookie_map[name] = value
-    if (csrf_token or "").strip():
-        cookie_map["csrftoken"] = csrf_token.strip()
-    now = datetime.now(timezone.utc).isoformat()
-    state = {
-        "auth_token": token,
-        "csrf_token": (csrf_token or "").strip() or cookie_map.get("csrftoken", ""),
-        "cookies": cookie_map,
-        "username": (username or "").strip(),
-        "device_uuid": device_uuid(),
-        "base_url": base_url(),
-        "obtained_at": now,
-        "last_login": now,
-        "auth_type": "browser",
-    }
-    save_state(state)
-    logger.info("Pandora session imported (%s)", state["username"] or "unknown user")
-    return state
-
-
 def logout(*, clear_credentials: bool = True) -> dict[str, Any]:
     previous = load_state()
     email = str(previous.get("username") or "").strip() or _secret("PANDORA_EMAIL")
     clear_state()
-    if clear_credentials:
-        forget_credentials(keep_email=False)
-        if email:
-            # Best-effort: delete_password never raises. A locked/unreachable
-            # keychain leaves the entry for the next logout or the wipe script.
-            from . import pandora_keychain
+    if clear_credentials and email:
+        # Best-effort: delete_password never raises. A locked/unreachable
+        # keychain leaves the entry for the next logout or the wipe script.
+        # The plugin never touches .env — any PANDORA_* there is the user's.
+        from . import pandora_keychain
 
-            pandora_keychain.delete_password(email)
+        pandora_keychain.delete_password(email)
     return {"logged_out": True, "previous_username": previous.get("username") or ""}

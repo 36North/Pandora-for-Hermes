@@ -1,7 +1,7 @@
 name: pandora
 label: Pandora
 kind: standalone
-version: 0.5.2
+version: 0.5.3
 author: Daniel Bow
 license: MIT
 description: >
@@ -32,7 +32,7 @@ optional_env:
     prompt: "Pandora account email"
     password: false
   - name: PANDORA_PASSWORD
-    description: "Pandora account password — by default `hermes pandora login` stores it in the OS keychain (Windows Credential Manager) instead of a file and refuses to fall back to plaintext; set it only if you keep it in the active profile's .env (explicit `--save-to env`) or an external secret source"
+    description: "Pandora account password — `hermes pandora login` stores it in the OS keychain (Windows Credential Manager) and never writes plaintext; set it only if you keep it in the active profile's .env yourself, or use an external secret source"
     prompt: "Pandora account password"
     password: true
   - name: PANDORA_API_BASE_URL

@@ -125,6 +125,25 @@ def test_login_request_shape(monkeypatch):
     assert seen["headers"] == {"X-CsrfToken": "csrf-123"}
 
 
+def test_login_uses_no_redirect_following(monkeypatch):
+    """The login client must not follow redirects (it sends the password + csrf)."""
+    seen = {}
+
+    class CapturingClient(FakeClient):
+        def __init__(self, *a, **kw):
+            seen.update(kw)
+            super().__init__(*a, **kw)
+
+        def post(self, url, json=None, headers=None):
+            return httpx.Response(200, json={"authToken": "t"},
+                                  request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(pandora_auth.httpx, "Client", CapturingClient)
+    monkeypatch.setattr(pandora_auth, "save_state", lambda state: None)
+    pandora_auth.login("me@example.com", "pw")
+    assert seen.get("follow_redirects") is False
+
+
 def test_login_wrong_password_requires_relogin(monkeypatch, fake_httpx):
     fake_httpx(lambda url: httpx.Response(
         400,
@@ -138,7 +157,7 @@ def test_login_wrong_password_requires_relogin(monkeypatch, fake_httpx):
     assert exc.value.relogin_required is True
 
 
-def test_login_perimeterx_blocked_suggests_browser_fallback(monkeypatch, fake_httpx):
+def test_login_perimeterx_blocked_points_at_retry(monkeypatch, fake_httpx):
     fake_httpx(lambda url: httpx.Response(
         403, json={"errorCode": 1215, "s2s": "high_score"},
         request=httpx.Request("POST", url)))
@@ -146,7 +165,8 @@ def test_login_perimeterx_blocked_suggests_browser_fallback(monkeypatch, fake_ht
         pandora_auth.login("me@example.com", "pw")
     message = str(exc.value)
     assert "PerimeterX" in message
-    assert "capture" in message
+    assert "hermes pandora login" in message
+    assert "capture" not in message
     assert exc.value.code == "pandora_login_http_403"
     assert exc.value.relogin_required is True
 
@@ -171,7 +191,7 @@ def test_relogin_without_saved_credentials(monkeypatch):
     with pytest.raises(pandora_auth.PandoraAuthRequiredError) as exc:
         pandora_auth.relogin()
     # The user-facing message must point at the login command (which
-    # stores the password in the OS keychain / .env for the next 401).
+    # stores the password in the OS keychain for the next 401).
     assert "hermes pandora login" in str(exc.value)
 
 
@@ -193,30 +213,6 @@ def test_relogin_calls_login(monkeypatch):
     assert pandora_auth.relogin() is state
 
 
-def test_import_session_stores_browser_state(monkeypatch):
-    captured = {}
-    monkeypatch.setattr(pandora_auth, "save_state", lambda state: captured.setdefault("state", state))
-    state = pandora_auth.import_session("tok-imp", "csrf-imp", "me@example.com")
-    assert state["auth_token"] == "tok-imp"
-    assert state["auth_type"] == "browser"
-    assert state["cookies"] == {"csrftoken": "csrf-imp"}
-    assert captured["state"]["username"] == "me@example.com"
-
-
-def test_import_session_requires_token(monkeypatch):
-    with pytest.raises(pandora_auth.PandoraAuthError) as exc:
-        pandora_auth.import_session("  ")
-    assert exc.value.code == "pandora_import_no_token"
-
-
-def test_capture_snippet_points_at_listener():
-    snippet = pandora_auth.capture_snippet()
-    assert "127.0.0.1:18642/capture" in snippet
-    assert "loginAuthToken" in snippet
-    assert "loginAuthToken" in pandora_auth.capture_snippet(9999)
-    assert "127.0.0.1:9999/capture" in pandora_auth.capture_snippet(9999)
-
-
 def test_auth_status_shape(monkeypatch):
     monkeypatch.setattr(pandora_auth, "load_state",
                         lambda: {"auth_token": "t", "username": "u", "auth_type": "password"})
@@ -231,38 +227,8 @@ def test_signup_url_points_at_register_page():
     assert pandora_auth.SIGNUP_URL == "https://www.pandora.com/account/register"
 
 
-# ── browser-captured sessions (PerimeterX fallback) ────────────────────────────────────────
-
-def test_import_session_stores_captured_cookies(monkeypatch):
-    captured = {}
-    monkeypatch.setattr(pandora_auth, "save_state",
-                        lambda state: captured.setdefault("state", state))
-    state = pandora_auth.import_session(
-        "tok-imp", "csrf-imp", "me@example.com",
-        cookies={"at": "tok-imp", "_pxhd": "px-1"})
-    assert state["cookies"]["_pxhd"] == "px-1"
-    assert state["cookies"]["csrftoken"] == "csrf-imp"
-    assert state["csrf_token"] == "csrf-imp"
-    assert captured["state"]["auth_token"] == "tok-imp"
-
-
-def test_capture_snippet_collects_cookies():
-    snippet = pandora_auth.capture_snippet()
-    assert "document.cookie" in snippet
-    assert "cookies: cookies" in snippet
-
-
-def test_capture_snippet_falls_back_to_server_mint():
-    """The SPA's localStorage token is short-lived and can be absent even
-    while the browser is still signed in (the 2026-11-15 live failure).
-    The snippet must therefore fall back to the same-origin
-    anonymousLogin call — and prove a server-minted token is the account
-    (guest tokens mint fine too: zero stations) before sending."""
-    snippet = pandora_auth.capture_snippet()
-    assert "/api/v1/auth/anonymousLogin" in snippet
-    assert "credentials: \"include\"" in snippet
-    assert "/api/v1/station/getStations" in snippet
-    # a zero-station (guest) token must abort the send
-    assert "guest session" in snippet
-    # the localStorage scan must run first (it also carries the username)
-    assert snippet.index("localStorage") < snippet.index("anonymousLogin")
+def test_removed_browser_capture_api_is_gone():
+    """The browser-session/PerimeterX fallback must not exist."""
+    assert not hasattr(pandora_auth, "capture_snippet")
+    assert not hasattr(pandora_auth, "import_session")
+    assert not hasattr(pandora_auth, "CAPTURE_PORT")

@@ -1,6 +1,6 @@
 [project]
 name = "hermes-pandora"
-version = "0.5.2"
+version = "0.5.3"
 description = "Pandora music control for Hermes Agent: playback, search, stations, feedback, collections and Cast output."
 authors = [{ name = "Daniel Bow" }]
 license = { text = "MIT" }
@@ -9,11 +9,9 @@ license = { text = "MIT" }
 requires-python = ">=3.12"
 # Casting uses pychromecast 14.x; install it into the plugin environment so a
 # clean install has casting without relying on the Hermes repo venv.
-# keyring backs `pandora login`'s default credential store: Windows
-# Credential Manager on Windows (pulls in pywin32-ctypes), the macOS Keychain
-# natively, and a Linux Secret Service where present — no separate user
-# install. On machines where no OS backend works, `--save-to auto` refuses
-# to store the password (no silent plaintext fallback); only an explicit
-# `--save-to env` writes the profile .env file. pandora_keychain.available()
-# names the backend.
-dependencies = ["pychromecast>=14,<15", "websockets>=13", "keyring>=25"]
+# keyring backs `pandora login`'s ONLY credential store: Windows Credential
+# Manager on Windows (pulls in pywin32-ctypes), the macOS Keychain natively,
+# and a Linux Secret Service where present — no separate user install. When
+# no OS backend works the password is NOT stored (the plugin never writes a
+# plaintext fallback); pandora_keychain.available() names the backend.
+dependencies = ["pychromecast>=14,<15", "websockets>=13,<16", "keyring>=25,<26"]

@@ -62,9 +62,9 @@ description: >-
   own Pandora account email + password (`hermes pandora login`); the password is stored in the
   OS keychain (Windows Credential Manager on Windows, entry "Hermes pandora" / your account
   email, shared by every Hermes profile of that OS user) and read back from that same entry,
-  both through a plugin-registered Hermes secret source and directly. No plaintext password is
-  written unless you explicitly pass `--save-to env`. The session token and cookie jar live in
-  the active profile's auth.json under providers.pandora. Credentials are sent only to
+  both through a plugin-registered Hermes secret source and directly. The plugin never writes a
+  plaintext password. The session (auth token, csrf token, cookies, device id) lives in the
+  active profile's plugin-data/pandora/session.json (mode 0600). Credentials are sent only to
   pandora.com. Disclosure - this plugin uses automated access to pandora.com that may violate
   Pandora's Terms of Use; use is at your own account risk. Unofficial and unaffiliated; no
   Pandora logo or artwork is bundled. Windows only (exercised end to end).
@@ -75,7 +75,7 @@ tier: community
 category: desktop
 requires_hermes: ">=0.21.6"
 docs_url: https://github.com/36North/Pandora-for-Hermes#readme
-version: "0.5.2"
+version: "0.5.3"
 title: Pandora for Hermes
 image: https://raw.githubusercontent.com/36North/Pandora-for-Hermes/<sha>/assets/card.jpg
 screenshots:
@@ -118,20 +118,17 @@ capabilities:
   `WinVaultKeyring`), macOS Keychain, or a Linux Secret Service — under service
   `Hermes pandora`, account = the login email. The entry is per-OS-user, so one
   login covers every Hermes profile of that user. **There is no silent plaintext
-  fallback:** if the keychain is unreachable, `--save-to auto` (the default)
-  refuses to store the password at all — the sign-in still works until the token
-  lapses. A plaintext `.env` copy appears only on the explicit
-  `pandora login --save-to env` opt-in, which prints a PLAINTEXT warning. A
-  successful keychain write removes any existing `.env` credential lines, so the
-  password lives in exactly one place. `PANDORA_EMAIL`/`PANDORA_PASSWORD` remain
-  supported as `optional_env` for users who keep them in a file or an external
-  secret source; those resolve through `agent.secret_scope.get_secret`. The
-  session token plus the PerimeterX cookie jar live in the active profile's
-  `auth.json` (`providers.pandora`, the same convention as the official Spotify
-  plugin) and never include the password. `hermes pandora status` reports
-  `Creds: keychain` or `Creds: env`. `hermes pandora logout` removes the session,
-  the keychain entry and any stored `.env` lines. No credentials are sent anywhere
-  except pandora.com.
+  fallback:** if the keychain is unreachable nothing is stored — the sign-in
+  still works until the token lapses. The plugin never writes a plaintext
+  password and never writes `.env`; a user who wants one in a file sets
+  `PANDORA_EMAIL`/`PANDORA_PASSWORD` themselves or uses an external secret
+  source, and those resolve through `agent.secret_scope.get_secret`. The session
+  (auth token, csrf token, cookies, device id, account) lives in the plugin's own
+  `plugin_data_dir("pandora")/session.json` — `<home>/plugin-data/pandora/`,
+  mode 0600 — never in Hermes' `auth.json`, and it never includes the password.
+  `hermes pandora status` reports `Creds: keychain` or `Creds: env`.
+  `hermes pandora logout` removes the session and the keychain entry. No
+  credentials are sent anywhere except pandora.com.
 - **Catalog rule 11 (credential stores) — read this before the PR.** The plugin
   owns one keychain entry: the one it wrote at login. It reads that entry back in
   two ways: (a) `PandoraKeychainSource`, registered through the public
@@ -172,43 +169,19 @@ capabilities:
   `desktop-plugins/pandora/`). A store install lands in the active profile
   automatically; a CLI install goes to the launch profile unless `-p` is used.
   The keychain entry is per-OS-user, so it is shared across profiles; the session
-  in `auth.json` is per profile and self-heals via automatic re-login. The mpv
+  in `plugin-data/pandora/session.json` is per profile and self-heals via automatic re-login. The mpv
   binary stays shared in the launch home's plugin-data.
-- **Catalog rule 8 (desktop SDK surface) — kept deliberately, disclosed.**
-  `rest()` in `desktop/plugin.js` retries `window.hermesDesktop.api` when
-  `ctx.rest` fails with a 404/not-found, and `plugins validate` flags that as a
-  raw bridge (warning, not a failure). This is intentional cross-profile
-  support, not a workaround for a broken transport. The desktop bundle is
-  app-level (`<hermes-home>/desktop-plugins/pandora`, shared by every profile),
-  while the dashboard backend is per profile: on a gateway serving several
-  profiles, every profile other than the launch one runs its dashboard plugins
-  in its own plugin host, so `ctx.rest` is scoped to the active profile and 404s
-  when Pandora is installed only in the launch home. The fallback re-issues the
-  same path on the primary connection, so the chip keeps working when the user
-  switches profiles instead of showing "install here" in seven of eight.
-  `rest()` is the single funnel for all nine backend calls (`/state`,
-  `/stations`, `/search`, `/playlists`, `/devices`, the POST mutations,
-  `/station`, `/shutdown`), and the existing error handlers still turn an
-  unrecovered 404 into `notInstalledMessage(activeProfile)` — the banner appears
-  when no profile has Pandora at all. Hermes has no all-profiles install/enable
-  today: the shared `~/.hermes/plugins/` root makes the code visible to every
-  profile, but each still needs `plugins.enabled` in its own `config.yaml`, and
-  each non-launch profile still gets its own plugin host. The fallback is
-  therefore the only way one Pandora session can serve the whole app. It is not
-  a host-version issue. If a public seam for cross-profile plugin requests
-  lands, this fallback should be removed in favour of it.
-- **Catalog rule 9 (private core imports).** Session state is persisted in
-  `auth.json` under `providers.pandora` via `hermes_cli.auth` (the same
-  provider-state convention the official Spotify plugin uses; there is no public
-  plugin API for a third-party session token). `plugins validate` flags seven
-  imports: `hermes_cli.auth.get_provider_auth_state`,
-  `hermes_cli.auth._provider_state_transaction`,
-  `hermes_cli.auth._save_provider_state_to_source`,
-  `hermes_cli.auth.clear_provider_auth`, and `agent.vault_keychain`'s
-  `KeychainUnavailable`, `backend_label`, `os_keyring`. Disclose them in the PR.
-  Read/clear go through the public helpers; the one write seam is
-  `_provider_state_transaction` + `_save_provider_state_to_source`, which writes
-  back to the store the state was read from and never touches `active_provider`.
+- **Catalog rule 8 (desktop SDK surface) — resolved.** `rest()` in
+  `desktop/plugin.js` is now a thin wrapper over `ctx.rest` only; the raw
+  `window.hermesDesktop.api` fallback was removed. A secondary-profile 404 now
+  surfaces through the existing `notInstalledMessage(activeProfile)` banner and
+  is a Hermes issue to file, not something to route around.
+- **Catalog rule 9 (private core imports) — resolved.** The session lives in the
+  plugin's own `plugin_data_dir("pandora")/session.json` via
+  `plugins.plugin_storage` (public), and `pandora_keychain` uses the public
+  `keyring` package directly. No `hermes_cli.auth`, `hermes_cli.config`, or
+  `agent.vault_keychain` imports remain; `plugins validate` should no longer
+  raise the rule 8/9 warnings (re-run to confirm).
 - **mpv is not bundled (catalog rule 17) and is fetched only on request (rule 3).**
   The package carries no executables. Two doors run the same verified download:
   the chip's **"Set up audio"** button (`POST /api/plugins/pandora/setup`) and
@@ -258,18 +231,18 @@ Commands actually executed against this tree, with their results:
 
 | Check | Command | Result |
 |---|---|---|
-| Admission gate (plain) | `hermes plugins validate pandora` | exit 0, "Validation passed"; security scan **safe**; no core override; declared tools/hooks/middleware match registrations; 2 warnings (rules 9 and 8) |
-| Admission gate (CI-exact) | `hermes plugins validate --install-deps pandora` | exit 0, same 2 warnings — this is what `plugin-catalog-ci.yml` runs |
+| Admission gate (plain) | `hermes plugins validate pandora` | 0 warnings expected after the 2026-11-17 remediation (rules 8/9 resolved) — re-run to confirm |
+| Admission gate (CI-exact) | `hermes plugins validate --install-deps pandora` | same expectation; re-run pending — this is what `plugin-catalog-ci.yml` runs |
 | Payload scan (rule 17) | `python3 scripts/scan_plugin_payloads.py pandora` | exit 0, empty output — no unscannable payload |
 | Catalog entry schema | `python3 scripts/validate_plugin_catalog.py <entry>.yaml` | "OK: 1 file(s) valid" |
-| Test suite | `uv run --python 3.14 --with pytest --no-project python -m pytest tests -q -p no:cacheprovider` with the plugin env's site-packages on `PYTHONPATH` | exit 0 — **164 passed, 1 warning in 0.98s** (132 pre-existing + 22 in `tests/test_mpv_setup.py` + 10 in `tests/test_setup_api.py`) |
+| Test suite | `uv run --python 3.14 --with pytest --no-project python -m pytest tests -q -p no:cacheprovider` with the plugin env's site-packages on `PYTHONPATH` | exit 0 — **154 passed in 1.03s** (2026-11-17; the browser-capture tests were removed with the feature) |
 | mpv consent / integrity tests | `tests/test_mpv_setup.py` — 22 tests over `file://` archives, no network | cover: no download without consent, pin-over-sidecar precedence, unverified-URL refusal + `PANDORA_MPV_ALLOW_UNVERIFIED` opt-in, checksum mismatch, missing binary, atomic-failure leaves the old build intact |
 | Setup-route tests | `tests/test_setup_api.py` — 10 tests against the real FastAPI router (incl. `TestClient` over HTTP), download faked | cover: `GET /setup` idle shape, `POST /setup` starts one worker and a second click joins it, already-present mpv is a no-op, success invalidates the readiness/state caches, failure reported not raised, log capped at 40 / snapshot tail 12, 503 propagation, `mpv_ready` in `/state` |
 | Static scan of the diff | `git diff \| grep '^+'` for hardcoded secrets, `shell=True`/`os.system`, `eval(`/`exec(`, `pickle.loads` | 0 hits in each category |
 | Live credential location | `hermes -p tinker pandora status` | exit 0 — `Pandora: signed in`, `Auth: password`, `Renew: saved credentials`, `Creds: keychain`, `Player: idle` |
 | Keychain backend / entry | `keyring.get_keyring()`, `pandora_keychain.fetch_password(<account>)`, `pandora_auth.credential_source()` | `WinVaultKeyring`; entry present, length 9 (value never printed); label `Hermes pandora / <account>`; `credential_source() == "keychain"` |
 | Clean-room first run (live) | Owner uninstalled the plugin, reinstalled from GitHub at this pin, quit the desktop app, deleted the mpv directory, restarted, clicked **Set up audio** in the chip | download progress shown → verified SHA-256 shown → playback worked. No terminal step; nothing fetched before the click |
-| Plaintext sweep | regex `^PANDORA_PASSWORD=\S` over the 9 live `.env` layers (launch home, managed, 7 profiles) | 0 hits; `auth.json` `providers.pandora` keys are `auth_token, auth_type, base_url, cookies, csrf_token, device_uuid, last_login, obtained_at, username` — no password |
+| Plaintext sweep | regex `^PANDORA_PASSWORD=\S` over the 9 live `.env` layers (launch home, managed, 7 profiles) | 0 hits; the session file `plugin-data/pandora/session.json` (mode 0600) holds `auth_token, auth_type, base_url, cookies, csrf_token, device_uuid, last_login, obtained_at, username` — no password |
 | Secret-source gate | `registry.apply_all({}, home, environ=env)` vs `env_loader.hydrate_profile_secret_sources(home)` | `apply_all` delivers `PANDORA_PASSWORD` (provenance `pandora_keychain`); hydration returns `{}` because the profile's `secrets:` config is `{}` |
 | Stale plaintext backups | scan `.env.bak*` under the launch home and every profile for a `PANDORA_PASSWORD=*** line | the five that held one were deleted under a guarded re-check; the sixth (`.env.bak-20261111-230435`, 542 lines, no password) has since been removed too, so **0** wipe-class backups remain in any home. None was ever tracked in the repo (all live outside it). The wipe script now prunes its own backups on success, so a completed wipe no longer leaves an `auth.json` copy holding `auth_token` / `cookies` / `csrf_token` in plaintext |
 

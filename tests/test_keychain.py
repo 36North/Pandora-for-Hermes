@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from pandora import pandora_auth, pandora_keychain
+from pandora.pandora_keychain import KeychainUnavailable
 from pandora.pandora_keychain_source import PandoraKeychainSource
 
 
@@ -49,8 +50,6 @@ class _Writer:
 
 
 def _no_keychain():
-    from agent.vault_keychain import KeychainUnavailable
-
     raise KeychainUnavailable("test: keyring not installed")
 
 
@@ -70,6 +69,7 @@ def fake_keyring(monkeypatch):
 
 @pytest.fixture
 def env_writer(monkeypatch):
+    """Patch the .env writers so a test can prove the plugin never calls them."""
     import hermes_cli.config as config
 
     writer = _Writer()
@@ -106,7 +106,7 @@ def test_store_and_fetch_degrade_when_the_keychain_is_unreachable(monkeypatch):
     assert pandora_keychain.delete_password("me@example.com") is False
 
 
-def test_backend_falls_back_to_the_explicit_windows_backend(monkeypatch, env_writer):
+def test_backend_falls_back_to_the_explicit_windows_backend(monkeypatch):
     """keyring auto-selection can land on `fail` (broken cffi chain); the
     explicit backend keeps the password in the OS store instead of .env."""
     backend = FakeKeyring()
@@ -121,43 +121,25 @@ def test_entry_account_normalization():
     assert pandora_keychain.entry_account("") == "default"
 
 
-# ── save_credentials targets ────────────────────────────────────────────────
+# ── save_credentials: keychain only, never .env ─────────────────────────────
 
-def test_save_credentials_auto_prefers_the_keychain_and_scrubs_env(fake_keyring, env_writer):
+def test_save_credentials_stores_in_the_keychain_and_never_touches_env(fake_keyring, env_writer):
     assert pandora_auth.save_credentials("me@example.com", "pw") == "keychain"
     assert fake_keyring.entries[("Hermes pandora", "me@example.com")] == "pw"
     assert env_writer.saved == {}
-    assert env_writer.removed == ["PANDORA_PASSWORD", "PANDORA_EMAIL"]
+    assert env_writer.removed == []
 
 
-def test_save_credentials_auto_refuses_instead_of_writing_plaintext(monkeypatch, env_writer):
+def test_save_credentials_refuses_instead_of_writing_plaintext(monkeypatch, env_writer):
     """The default must never degrade to a plaintext .env password."""
     _unavailable(monkeypatch)
     with pytest.raises(pandora_auth.PandoraAuthError) as err:
         pandora_auth.save_credentials("me@example.com", "pw")
     assert err.value.code == "pandora_keychain_unavailable"
     assert "NOT stored" in str(err.value)
-    assert "--save-to env" in str(err.value)
+    assert "PANDORA_PASSWORD" in str(err.value)
     assert env_writer.saved == {}
-
-
-def test_save_credentials_keychain_only_raises_when_unreachable(monkeypatch):
-    _unavailable(monkeypatch)
-    with pytest.raises(pandora_auth.PandoraAuthError) as err:
-        pandora_auth.save_credentials("me@example.com", "pw", save_to="keychain")
-    assert err.value.code == "pandora_keychain_unavailable"
-
-
-def test_save_credentials_env_only_never_touches_the_keychain(fake_keyring, env_writer):
-    assert pandora_auth.save_credentials("me@example.com", "pw", save_to="env") == "env"
-    assert fake_keyring.entries == {}
-    assert env_writer.saved == {"PANDORA_EMAIL": "me@example.com", "PANDORA_PASSWORD": "pw"}
-
-
-def test_save_credentials_rejects_an_unknown_target(env_writer):
-    with pytest.raises(pandora_auth.PandoraAuthError) as err:
-        pandora_auth.save_credentials("me@example.com", "pw", save_to="cloud")
-    assert err.value.code == "pandora_bad_save_target"
+    assert env_writer.removed == []
 
 
 # ── secret source + status + logout ─────────────────────────────────────────
@@ -231,6 +213,5 @@ def test_logout_deletes_the_keychain_entry(fake_keyring, monkeypatch):
     pandora_keychain.store_password("me@example.com", "pw")
     monkeypatch.setattr(pandora_auth, "load_state", lambda: {"username": "me@example.com"})
     monkeypatch.setattr(pandora_auth, "clear_state", lambda: None)
-    monkeypatch.setattr(pandora_auth, "forget_credentials", lambda **kw: None)
     pandora_auth.logout()
     assert fake_keyring.entries == {}
